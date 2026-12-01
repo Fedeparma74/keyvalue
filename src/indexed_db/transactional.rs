@@ -21,7 +21,7 @@ use tokio::sync::RwLock;
 use crate::{
     AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncTransactionalKVDB,
     indexed_db::{
-        CommandRequestClosure, CommandResponse, IdbBounds, idb_bounds,
+        CommandRequestClosure, CommandResponse, IdbBounds, idb_bounds, idb_limit,
         indexed_db_error_to_io_error, keys_between, read_between, rows_between,
     },
 };
@@ -224,7 +224,15 @@ impl<'a> AsyncKVReadTransaction<'a> for ReadTransaction {
         let Some(bounds) = idb_bounds(&range) else {
             return Ok(Vec::new());
         };
-        let items = read_between(&self.command_request_sender, table_name, bounds, true).await?;
+        let limit = idb_limit(&range);
+        let items = read_between(
+            &self.command_request_sender,
+            table_name,
+            bounds,
+            limit,
+            true,
+        )
+        .await?;
         Ok(crate::apply_range_in_memory(items, &range))
     }
 
@@ -248,11 +256,18 @@ impl<'a> AsyncKVReadTransaction<'a> for ReadTransaction {
         let Some(bounds) = idb_bounds(&range) else {
             return Ok(Vec::new());
         };
-        let keys = read_between(&self.command_request_sender, table_name, bounds, false)
-            .await?
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
+        let limit = idb_limit(&range);
+        let keys = read_between(
+            &self.command_request_sender,
+            table_name,
+            bounds,
+            limit,
+            false,
+        )
+        .await?
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
         Ok(keys_apply_range(keys, &range))
     }
 }
@@ -326,8 +341,14 @@ impl TableRead {
                 }
                 CommandResponse::Iter(key_values)
             }
-            TableRead::Rows(bounds) => CommandResponse::Iter(rows_between(store, bounds).await?),
-            TableRead::Keys(bounds) => CommandResponse::Keys(keys_between(store, bounds).await?),
+            // A write transaction's scan answers its staged writes beside the
+            // store's rows, so it reads every key between the bounds.
+            TableRead::Rows(bounds) => {
+                CommandResponse::Iter(rows_between(store, bounds, None).await?)
+            }
+            TableRead::Keys(bounds) => {
+                CommandResponse::Keys(keys_between(store, bounds, None).await?)
+            }
         })
     }
 }

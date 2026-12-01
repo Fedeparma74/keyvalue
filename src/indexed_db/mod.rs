@@ -98,7 +98,6 @@ type IdbBounds = (std::ops::Bound<String>, std::ops::Bound<String>);
 /// keys read are then filtered and ordered as this crate orders them.
 fn idb_bounds(range: &crate::KeyRange) -> Option<IdbBounds> {
     fn idb_bound(bound: crate::Bound) -> std::ops::Bound<String> {
-        let orders_alike = |key: &str| key.chars().all(|c| c < '\u{E000}');
         match bound {
             crate::Bound::Included(key) if orders_alike(&key) => std::ops::Bound::Included(key),
             crate::Bound::Excluded(key) if orders_alike(&key) => std::ops::Bound::Excluded(key),
@@ -107,6 +106,30 @@ fn idb_bounds(range: &crate::KeyRange) -> Option<IdbBounds> {
     }
     let (lower, upper) = range.scan_bounds()?;
     Some((idb_bound(lower), idb_bound(upper)))
+}
+
+/// Whether IndexedDB's order and this crate's agree on `key` against any
+/// other key: every character of it is below U+E000 (see [`idb_bounds`]).
+fn orders_alike(key: &str) -> bool {
+    key.chars().all(|c| c < '\u{E000}')
+}
+
+/// The most keys IndexedDB is asked for, to read `range` between its
+/// bounds: the range's limit, where it reads forward and IndexedDB reads
+/// both bounds as the range gives them; `None`, every key between them,
+/// otherwise. The first keys IndexedDB answers are this crate's first while
+/// every key it answers orders alike (see [`keys_between`]).
+fn idb_limit(range: &crate::KeyRange) -> Option<u32> {
+    if range.direction != crate::Direction::Forward {
+        return None;
+    }
+    let limit = u32::try_from(range.limit?).ok()?;
+    let (lower, upper) = range.scan_bounds()?;
+    let as_given = |bound: &crate::Bound| match bound {
+        crate::Bound::Unbounded => true,
+        crate::Bound::Included(key) | crate::Bound::Excluded(key) => orders_alike(key),
+    };
+    (as_given(&lower) && as_given(&upper)).then_some(limit)
 }
 
 /// `bounds` as an IndexedDB key range; `None` for the whole store, which
@@ -124,16 +147,22 @@ fn js_range(bounds: IdbBounds) -> Option<(std::ops::Bound<JsValue>, std::ops::Bo
     }
 }
 
-/// The keys of `store` between `bounds`, in IndexedDB's order. No value is
-/// read.
+/// The keys of `store` between `bounds`, in IndexedDB's order, the first
+/// `limit` of them where given (see [`idb_limit`]). No value is read.
+///
+/// IndexedDB's first keys between two bounds this crate orders alike are
+/// this crate's first while each of them orders alike: compared with one of
+/// them, any key sorts the same way in both orders. Where one of them does
+/// not, the keys are read again, every one between the bounds.
 async fn keys_between(
     store: &ObjectStore<Infallible>,
     bounds: IdbBounds,
+    limit: Option<u32>,
 ) -> Result<Vec<String>, indexed_db::Error<Infallible>> {
-    let keys = match js_range(bounds) {
-        None => store.get_all_keys(None).await?,
-        Some(range) => store.get_all_keys_in(range, None).await?,
-    };
+    let mut keys = keys_up_to(store, bounds.clone(), limit).await?;
+    if limit.is_some() && !all_order_alike(&keys) {
+        keys = keys_up_to(store, bounds, None).await?;
+    }
     Ok(keys
         .into_iter()
         .map(|key| {
@@ -143,19 +172,39 @@ async fn keys_between(
         .collect())
 }
 
-/// The keys and values of `store` between `bounds`, in IndexedDB's order:
-/// two bulk reads in the caller's transaction, which see the same rows.
+/// The keys of `store` between `bounds`, at most `limit` of them, as
+/// IndexedDB answers them.
+async fn keys_up_to(
+    store: &ObjectStore<Infallible>,
+    bounds: IdbBounds,
+    limit: Option<u32>,
+) -> Result<Vec<JsValue>, indexed_db::Error<Infallible>> {
+    match js_range(bounds) {
+        None => store.get_all_keys(limit).await,
+        Some(range) => store.get_all_keys_in(range, limit).await,
+    }
+}
+
+/// Whether every key of `keys` orders alike (see [`orders_alike`]).
+fn all_order_alike(keys: &[JsValue]) -> bool {
+    keys.iter()
+        .all(|key| key.as_string().is_some_and(|key| orders_alike(&key)))
+}
+
+/// The keys and values of `store` between `bounds`, in IndexedDB's order,
+/// the first `limit` of them where given, read again in whole as
+/// [`keys_between`] does: two bulk reads in the caller's transaction, which
+/// see the same rows.
 async fn rows_between(
     store: &ObjectStore<Infallible>,
     bounds: IdbBounds,
+    limit: Option<u32>,
 ) -> Result<Vec<(String, Vec<u8>)>, indexed_db::Error<Infallible>> {
-    let (keys, values) = match js_range(bounds) {
-        None => (store.get_all_keys(None).await?, store.get_all(None).await?),
-        Some(range) => (
-            store.get_all_keys_in(range.clone(), None).await?,
-            store.get_all_in(range, None).await?,
-        ),
-    };
+    let mut rows = rows_up_to(store, bounds.clone(), limit).await?;
+    if limit.is_some() && !all_order_alike(&rows.0) {
+        rows = rows_up_to(store, bounds, None).await?;
+    }
+    let (keys, values) = rows;
     Ok(keys
         .into_iter()
         .zip(values)
@@ -169,13 +218,34 @@ async fn rows_between(
         .collect())
 }
 
-/// Reads the rows of `table_name` between `bounds` in a read-only
-/// transaction run through the command channel: with their values, or with
-/// empty ones when `values` is false. A table with no store holds nothing.
+/// The keys and values of `store` between `bounds`, at most `limit` of
+/// them, as IndexedDB answers them.
+async fn rows_up_to(
+    store: &ObjectStore<Infallible>,
+    bounds: IdbBounds,
+    limit: Option<u32>,
+) -> Result<(Vec<JsValue>, Vec<JsValue>), indexed_db::Error<Infallible>> {
+    Ok(match js_range(bounds) {
+        None => (
+            store.get_all_keys(limit).await?,
+            store.get_all(limit).await?,
+        ),
+        Some(range) => (
+            store.get_all_keys_in(range.clone(), limit).await?,
+            store.get_all_in(range, limit).await?,
+        ),
+    })
+}
+
+/// Reads the rows of `table_name` between `bounds`, the first `limit` of
+/// them where given, in a read-only transaction run through the command
+/// channel: with their values, or with empty ones when `values` is false. A
+/// table with no store holds nothing.
 async fn read_between(
     sender: &CommandSender,
     table_name: &str,
     bounds: IdbBounds,
+    limit: Option<u32>,
     values: bool,
 ) -> io::Result<Vec<(String, Vec<u8>)>> {
     let table_name = table_name.to_string();
@@ -190,9 +260,9 @@ async fn read_between(
                 .run::<_, Infallible>(move |tx: Transaction<Infallible>| async move {
                     let store = tx.object_store(&table_name)?;
                     if values {
-                        rows_between(&store, bounds).await
+                        rows_between(&store, bounds, limit).await
                     } else {
-                        Ok(keys_between(&store, bounds)
+                        Ok(keys_between(&store, bounds, limit)
                             .await?
                             .into_iter()
                             .map(|key| (key, Vec::new()))
@@ -691,7 +761,15 @@ impl AsyncKeyValueDB for IndexedDB {
         let Some(bounds) = idb_bounds(&range) else {
             return Ok(Vec::new());
         };
-        let items = read_between(&self.command_request_sender, table_name, bounds, true).await?;
+        let limit = idb_limit(&range);
+        let items = read_between(
+            &self.command_request_sender,
+            table_name,
+            bounds,
+            limit,
+            true,
+        )
+        .await?;
         Ok(crate::apply_range_in_memory(items, &range))
     }
 
@@ -971,7 +1049,15 @@ impl AsyncKeyValueDB for IndexedDB {
         let Some(bounds) = idb_bounds(&range) else {
             return Ok(Vec::new());
         };
-        let items = read_between(&self.command_request_sender, table_name, bounds, false).await?;
+        let limit = idb_limit(&range);
+        let items = read_between(
+            &self.command_request_sender,
+            table_name,
+            bounds,
+            limit,
+            false,
+        )
+        .await?;
         Ok(crate::apply_range_in_memory(items, &range)
             .into_iter()
             .map(|(k, _)| k)
@@ -1272,7 +1358,7 @@ mod bounded_read_tests {
         );
         assert_visits!(
             "read transaction: iter_range, limited",
-            3,
+            2,
             ["b:1", "b:2"],
             rows(
                 read.iter_range(TABLE, KeyRange::prefix(PREFIX).with_limit(2))
@@ -1328,5 +1414,80 @@ mod bounded_read_tests {
             rows(write.iter_from_prefix(TABLE, PREFIX).await.unwrap())
         );
         write.abort().await.unwrap();
+    }
+
+    /// A forward read with a limit asks IndexedDB for that many keys, from
+    /// where it starts, however many keys the store holds after it: a page of
+    /// a walk reads the page alone, the database's own read and a read
+    /// transaction's. Where a key IndexedDB answers orders apart from this
+    /// crate's order, the read is made again in whole, and answers this
+    /// crate's first keys.
+    #[wasm_bindgen_test]
+    async fn a_limited_read_asks_indexed_db_for_its_limit_alone() {
+        const WALKED: &str = "walked";
+        let db = IndexedDB::open("keyvalue-limited-reads").await.unwrap();
+        AsyncKeyValueDB::clear(&db).await.unwrap();
+        let mut seed = Vec::new();
+        for i in 0..300 {
+            seed.push(WriteOp::Insert {
+                table_name: WALKED.to_string(),
+                key: format!("a{i:04}"),
+                value: b"walked".to_vec(),
+            });
+        }
+        // IndexedDB orders "e\u{10000}" first, this crate "e\u{E000}".
+        for key in ["e\u{E000}", "e\u{10000}"] {
+            seed.push(WriteOp::Insert {
+                table_name: WALKED.to_string(),
+                key: key.to_string(),
+                value: b"apart".to_vec(),
+            });
+        }
+        db.begin_write()
+            .await
+            .unwrap()
+            .batch_commit(seed)
+            .await
+            .unwrap();
+        let page = || KeyRange::all().start_after("a0099").with_limit(5);
+        let want = ["a0100", "a0101", "a0102", "a0103", "a0104"];
+        let rows = |rows: Vec<(String, Vec<u8>)>| -> Vec<String> {
+            rows.into_iter().map(|(key, _)| key).collect()
+        };
+
+        assert_visits!(
+            "keys_range, a page",
+            5,
+            want,
+            AsyncKeyValueDB::keys_range(&db, WALKED, page())
+                .await
+                .unwrap()
+        );
+        assert_visits!(
+            "iter_range, a page",
+            5,
+            want,
+            rows(
+                AsyncKeyValueDB::iter_range(&db, WALKED, page())
+                    .await
+                    .unwrap()
+            )
+        );
+        let read = db.begin_read().await.unwrap();
+        assert_visits!(
+            "read transaction: keys_range, a page",
+            5,
+            want,
+            read.keys_range(WALKED, page()).await.unwrap()
+        );
+        drop(read);
+        assert_visits!(
+            "keys_range, a page of keys ordered apart",
+            2,
+            ["e\u{E000}"],
+            AsyncKeyValueDB::keys_range(&db, WALKED, KeyRange::prefix("e").with_limit(1))
+                .await
+                .unwrap()
+        );
     }
 }

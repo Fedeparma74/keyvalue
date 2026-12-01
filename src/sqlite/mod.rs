@@ -770,33 +770,16 @@ impl AsyncKeyValueDB for SqliteDB {
         Ok(out)
     }
 
+    /// The prefix's key range (see [`crate::KeyRange::prefix`]): read between
+    /// its bounds, which compare keys byte for byte, so it answers the rows
+    /// whose keys start with the prefix, and no row of another case.
     async fn iter_from_prefix(
         &self,
         table: &str,
         prefix: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        validate_table_name(table)?;
-        let conn = self.conn().await;
-        if !table_exists(&conn, table).await? {
-            return Ok(Vec::new());
-        }
-        let like_pattern = format!("{}%", escape_like(prefix));
-        let sql = format!(
-            "SELECT key, value FROM \"{}\" WHERE key LIKE ? ESCAPE '\\'",
-            table
-        );
-        let mut stmt = conn.prepare(&sql).await.map_err(io::Error::other)?;
-        let mut rows = stmt
-            .query([like_pattern.as_str()])
+        self.iter_range(table, crate::KeyRange::prefix(prefix))
             .await
-            .map_err(io::Error::other)?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next().await.map_err(io::Error::other)? {
-            let key: String = row.get(0).map_err(io::Error::other)?;
-            let val: Vec<u8> = row.get(1).map_err(io::Error::other)?;
-            result.push((key, val));
-        }
-        Ok(result)
     }
 
     async fn iter_range(

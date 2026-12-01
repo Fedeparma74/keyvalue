@@ -1083,6 +1083,71 @@ mod tests {
         common::test_async_db_edge_cases(&db).await;
     }
 
+    /// The database's own `iter_from_prefix` answers the rows whose keys
+    /// start with the prefix, byte for byte, and no other: not those of
+    /// another case, nor those around the prefix's range.
+    #[cfg(all(feature = "async", feature = "sqlite"))]
+    #[tokio::test]
+    async fn test_async_sqlite_iter_from_prefix_answers_exactly_its_rows() {
+        use keyvalue::AsyncKeyValueDB;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir
+            .path()
+            .join("test_async_sqlite_iter_from_prefix_db");
+        let db = keyvalue::sqlite::SqliteDB::open(&path).await.unwrap();
+        for key in [
+            "p",
+            "q",
+            "q:",
+            "q:1",
+            "q:2",
+            "Q:1",
+            "Q:3",
+            "q;",
+            "q:\u{10FFFF}",
+            "r:1",
+        ] {
+            AsyncKeyValueDB::insert(&db, "prefixed", key, key.as_bytes())
+                .await
+                .unwrap();
+        }
+
+        for (prefix, want) in [
+            ("q:", vec!["q:", "q:1", "q:2", "q:\u{10FFFF}"]),
+            ("Q:", vec!["Q:1", "Q:3"]),
+            ("q", vec!["q", "q:", "q:1", "q:2", "q:\u{10FFFF}", "q;"]),
+            ("q:%", vec![]),
+            (
+                "",
+                vec![
+                    "Q:1",
+                    "Q:3",
+                    "p",
+                    "q",
+                    "q:",
+                    "q:1",
+                    "q:2",
+                    "q:\u{10FFFF}",
+                    "q;",
+                    "r:1",
+                ],
+            ),
+        ] {
+            let mut keys: Vec<String> = AsyncKeyValueDB::iter_from_prefix(&db, "prefixed", prefix)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(key, value)| {
+                    assert_eq!(value, key.as_bytes());
+                    key
+                })
+                .collect();
+            keys.sort();
+            assert_eq!(keys, want, "prefix {prefix:?}");
+        }
+    }
+
     #[cfg(all(feature = "async", feature = "versioned", feature = "sqlite"))]
     #[tokio::test]
     async fn test_async_versioned_sqlite() {
