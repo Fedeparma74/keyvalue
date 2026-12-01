@@ -163,6 +163,13 @@ mod tests {
 
     #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
     #[tokio::test]
+    async fn test_async_transactional_in_memory_reads_after_a_write_to_a_new_table() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_async_transactional_reads_after_a_write_to_a_new_table(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[tokio::test]
     async fn test_async_transactional_in_memory() {
         let db = keyvalue::in_memory::InMemoryDB::new();
         common::test_async_transactional_db(&db).await;
@@ -419,6 +426,17 @@ mod tests {
 
     #[cfg(all(feature = "async", feature = "transactional", feature = "redb"))]
     #[tokio::test]
+    async fn test_async_transactional_redb_reads_after_a_write_to_a_new_table() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir
+            .path()
+            .join("test_async_transactional_redb_reads_after_a_write_to_a_new_table_db");
+        let db = keyvalue::redb::RedbDB::open(&path).unwrap();
+        common::test_async_transactional_reads_after_a_write_to_a_new_table(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "redb"))]
+    #[tokio::test]
     async fn test_async_transactional_redb() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("test_async_transactional_redb_db");
@@ -652,6 +670,17 @@ mod tests {
             .join("test_async_transactional_fjall_ryow_all_methods_db");
         let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
         common::test_async_transactional_ryow_all_methods(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "fjall"))]
+    #[tokio::test]
+    async fn test_async_transactional_fjall_reads_after_a_write_to_a_new_table() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir
+            .path()
+            .join("test_async_transactional_fjall_reads_after_a_write_to_a_new_table_db");
+        let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
+        common::test_async_transactional_reads_after_a_write_to_a_new_table(&db).await;
     }
 
     #[cfg(all(feature = "transactional", feature = "fjall"))]
@@ -913,6 +942,17 @@ mod tests {
         common::test_async_transactional_ryow_all_methods(&db).await;
     }
 
+    #[cfg(all(feature = "async", feature = "transactional", feature = "rocksdb"))]
+    #[tokio::test]
+    async fn test_async_transactional_rocksdb_reads_after_a_write_to_a_new_table() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir
+            .path()
+            .join("test_async_transactional_rocksdb_reads_after_a_write_to_a_new_table_db");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        common::test_async_transactional_reads_after_a_write_to_a_new_table(&db).await;
+    }
+
     #[cfg(all(feature = "transactional", feature = "rocksdb"))]
     #[test]
     fn test_transactional_rocksdb_keys_range() {
@@ -1072,6 +1112,17 @@ mod tests {
             .join("test_async_transactional_sqlite_ryow_all_methods_db");
         let db = keyvalue::sqlite::SqliteDB::open(&path).await.unwrap();
         common::test_async_transactional_ryow_all_methods(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "sqlite"))]
+    #[tokio::test]
+    async fn test_async_transactional_sqlite_reads_after_a_write_to_a_new_table() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir
+            .path()
+            .join("test_async_transactional_sqlite_reads_after_a_write_to_a_new_table_db");
+        let db = keyvalue::sqlite::SqliteDB::open(&path).await.unwrap();
+        common::test_async_transactional_reads_after_a_write_to_a_new_table(&db).await;
     }
 
     #[cfg(all(feature = "async", feature = "transactional", feature = "sqlite"))]

@@ -168,6 +168,76 @@ mod tests {
 
     #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
     #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_transactional_indexed_db_reads_after_a_write_to_a_new_table() {
+        use keyvalue::{
+            AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncKeyValueDB,
+            AsyncTransactionalKVDB,
+        };
+
+        let name = "test_async_transactional_indexed_db_reads_after_a_write_to_a_new_table_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_transactional_reads_after_a_write_to_a_new_table(&db).await;
+
+        // The stores made for the reads of a write transaction are not kept,
+        // so one that never commits leaves no table behind.
+        AsyncKeyValueDB::insert(&db, "stored", "a", b"1")
+            .await
+            .unwrap();
+        let mut write = db.begin_write().await.unwrap();
+        write.insert("uncommitted", "a", b"2").await.unwrap();
+        assert_eq!(
+            write.iter("stored").await.unwrap(),
+            vec![("a".to_string(), b"1".to_vec())]
+        );
+        assert_eq!(
+            write.iter("uncommitted").await.unwrap(),
+            vec![("a".to_string(), b"2".to_vec())]
+        );
+        write.abort().await.unwrap();
+        let read = db.begin_read().await.unwrap();
+        assert_eq!(
+            read.table_names().await.unwrap(),
+            vec!["stored".to_string()]
+        );
+        assert!(read.iter("uncommitted").await.unwrap().is_empty());
+        drop(read);
+        AsyncKeyValueDB::clear(&db).await.unwrap();
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_transactional_indexed_db_ryow_all_methods() {
+        let name = "test_async_transactional_indexed_db_ryow_all_methods_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_transactional_ryow_all_methods(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_transactional_indexed_db_ryow_iter_from_prefix() {
+        let name = "test_async_transactional_indexed_db_ryow_iter_from_prefix_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_transactional_ryow_iter_from_prefix(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_transactional_indexed_db_keys_range() {
+        let name = "test_async_transactional_indexed_db_keys_range_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_transactional_keys_range(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_batch_commit_indexed_db() {
+        let name = "test_async_batch_commit_indexed_db_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_batch_commit(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
     async fn test_async_indexed_db_reopens_a_lost_connection() {
         use futures::future::join;
         use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};

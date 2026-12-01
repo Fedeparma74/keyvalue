@@ -1261,6 +1261,198 @@ pub async fn test_async_transactional_ryow_iter_from_prefix<D: keyvalue::AsyncTr
     w.commit().await.unwrap();
 }
 
+/// A write transaction that has staged a write to a table the store does not
+/// have yet reads every table as stored plus staged: scans, ranges, pages,
+/// keys, values, counts, gets and table names, both of the table the store
+/// already had and of the new one.
+#[cfg(all(feature = "async", feature = "transactional"))]
+pub async fn test_async_transactional_reads_after_a_write_to_a_new_table<
+    D: keyvalue::AsyncTransactionalKVDB,
+>(
+    db: &D,
+) {
+    use keyvalue::{AsyncKVReadTransaction, AsyncKVWriteTransaction, Direction, KeyRange};
+
+    fn rows(rows: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+        rows.iter()
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+            .collect()
+    }
+    fn keys(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+    fn values(values: &[&str]) -> Vec<Vec<u8>> {
+        values.iter().map(|v| v.as_bytes().to_vec()).collect()
+    }
+    fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+        items.sort();
+        items
+    }
+
+    {
+        let mut w = db.begin_write().await.unwrap();
+        w.insert("stored", "a/1", b"1").await.unwrap();
+        w.insert("stored", "a/2", b"2").await.unwrap();
+        w.insert("stored", "b/1", b"3").await.unwrap();
+        w.commit().await.unwrap();
+    }
+
+    let mut write = db.begin_write().await.unwrap();
+    assert_eq!(write.insert("created", "a/1", b"n1").await.unwrap(), None);
+
+    // The table the store had.
+    assert_eq!(
+        sorted(write.iter("stored").await.unwrap()),
+        rows(&[("a/1", "1"), ("a/2", "2"), ("b/1", "3")])
+    );
+    assert_eq!(
+        sorted(write.iter_from_prefix("stored", "a/").await.unwrap()),
+        rows(&[("a/1", "1"), ("a/2", "2")])
+    );
+    assert_eq!(
+        write
+            .iter_range("stored", KeyRange::prefix("a/"))
+            .await
+            .unwrap(),
+        rows(&[("a/1", "1"), ("a/2", "2")])
+    );
+    assert_eq!(
+        write
+            .iter_range("stored", KeyRange::all().reverse().with_limit(1))
+            .await
+            .unwrap(),
+        rows(&[("b/1", "3")])
+    );
+    assert_eq!(
+        write
+            .iter_paginated("stored", None, 2, Direction::Forward)
+            .await
+            .unwrap(),
+        rows(&[("a/1", "1"), ("a/2", "2")])
+    );
+    assert_eq!(
+        write
+            .iter_paginated("stored", Some("a/2"), 2, Direction::Forward)
+            .await
+            .unwrap(),
+        rows(&[("b/1", "3")])
+    );
+    assert_eq!(
+        write
+            .iter_from_prefix_paginated("stored", "a/", None, 10, Direction::Reverse)
+            .await
+            .unwrap(),
+        rows(&[("a/2", "2"), ("a/1", "1")])
+    );
+    assert_eq!(
+        sorted(write.keys("stored").await.unwrap()),
+        keys(&["a/1", "a/2", "b/1"])
+    );
+    assert_eq!(
+        sorted(write.values("stored").await.unwrap()),
+        values(&["1", "2", "3"])
+    );
+    assert_eq!(
+        write
+            .keys_range("stored", KeyRange::prefix("a/"))
+            .await
+            .unwrap(),
+        keys(&["a/1", "a/2"])
+    );
+    assert_eq!(
+        write
+            .keys_paginated("stored", None, 10, Direction::Forward)
+            .await
+            .unwrap(),
+        keys(&["a/1", "a/2", "b/1"])
+    );
+    assert_eq!(
+        write
+            .values_paginated("stored", Some("a/1"), 10, Direction::Forward)
+            .await
+            .unwrap(),
+        values(&["2", "3"])
+    );
+    assert_eq!(
+        write.get("stored", "b/1").await.unwrap(),
+        Some(b"3".to_vec())
+    );
+    assert!(write.contains_key("stored", "a/2").await.unwrap());
+
+    // The table only this transaction has written to.
+    assert_eq!(write.iter("created").await.unwrap(), rows(&[("a/1", "n1")]));
+    assert_eq!(
+        write.iter_from_prefix("created", "a/").await.unwrap(),
+        rows(&[("a/1", "n1")])
+    );
+    assert_eq!(
+        write
+            .iter_range("created", KeyRange::prefix("a/"))
+            .await
+            .unwrap(),
+        rows(&[("a/1", "n1")])
+    );
+    assert_eq!(
+        write
+            .keys_range("created", KeyRange::prefix("a/"))
+            .await
+            .unwrap(),
+        keys(&["a/1"])
+    );
+    assert_eq!(write.keys("created").await.unwrap().len(), 1);
+    assert_eq!(
+        write.get("created", "a/1").await.unwrap(),
+        Some(b"n1".to_vec())
+    );
+
+    assert_eq!(
+        sorted(write.table_names().await.unwrap()),
+        keys(&["created", "stored"])
+    );
+    assert!(write.contains_table("created").await.unwrap());
+
+    // Further writes to both tables read back the same way.
+    assert_eq!(write.insert("created", "a/2", b"n2").await.unwrap(), None);
+    assert_eq!(write.insert("stored", "a/3", b"4").await.unwrap(), None);
+    assert_eq!(
+        write.remove("stored", "a/1").await.unwrap(),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(
+        write
+            .iter_range("stored", KeyRange::prefix("a/"))
+            .await
+            .unwrap(),
+        rows(&[("a/2", "2"), ("a/3", "4")])
+    );
+    assert_eq!(write.keys("stored").await.unwrap().len(), 3);
+    assert_eq!(
+        write.iter_range("created", KeyRange::all()).await.unwrap(),
+        rows(&[("a/1", "n1"), ("a/2", "n2")])
+    );
+    write.commit().await.unwrap();
+
+    {
+        let read = db.begin_read().await.unwrap();
+        assert_eq!(
+            read.iter_range("stored", KeyRange::all()).await.unwrap(),
+            rows(&[("a/2", "2"), ("a/3", "4"), ("b/1", "3")])
+        );
+        assert_eq!(
+            read.iter_range("created", KeyRange::all()).await.unwrap(),
+            rows(&[("a/1", "n1"), ("a/2", "n2")])
+        );
+        assert_eq!(
+            sorted(read.table_names().await.unwrap()),
+            keys(&["created", "stored"])
+        );
+    }
+
+    let mut w = db.begin_write().await.unwrap();
+    w.clear().await.unwrap();
+    w.commit().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // AsyncTransactionalKVDB
 // ---------------------------------------------------------------------------
