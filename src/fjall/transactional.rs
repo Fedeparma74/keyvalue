@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, RwLock};
 
@@ -6,7 +6,7 @@ use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase, Snapshot};
 
 use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
 
-use super::{FjallDB, META_DELETED_KEYSPACE};
+use super::{FjallDB, META_DELETED_KEYSPACE, byte_bound};
 
 fn lock_poisoned() -> io::Error {
     io::Error::other("RwLock poisoned")
@@ -38,8 +38,8 @@ pub struct ReadTransaction {
 pub struct WriteTransaction {
     db: Arc<SingleWriterTxDatabase>,
     snapshot: Snapshot,
-    pending: HashMap<String, HashMap<String, Option<Vec<u8>>>>, // For RYOW
-    tx_deleted_tables: HashSet<String>,                         // Local to this transaction
+    pending: HashMap<String, BTreeMap<String, Option<Vec<u8>>>>, // For RYOW, by key
+    tx_deleted_tables: HashSet<String>,                          // Local to this transaction
     /// Tables that were deleted *and then re-populated* within the same
     /// transaction (i.e. `delete_table` followed by `insert` for the same
     /// table name).  Their keyspace must be wiped during `commit()` *before*
@@ -155,6 +155,7 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
 
         let mut result = Vec::new();
         for item in self.snapshot.prefix(&ks, prefix.as_bytes()) {
+            crate::range::visited();
             let (k, v) = item.into_inner().map_err(io::Error::other)?;
             let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
             result.push((k_str, v.to_vec()));
@@ -167,8 +168,6 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
         table: &str,
         range: crate::KeyRange,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        use core::ops::Bound as OB;
-
         if table == META_DELETED_KEYSPACE || self.deleted_tables.contains(table) {
             return Ok(Vec::new());
         }
@@ -180,24 +179,19 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
             .keyspace(table, || self.ks_options())
             .map_err(io::Error::other)?;
 
-        let lower = match &range.lower {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
         };
-        let upper = match &range.upper {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-        };
-
-        let iter = self.snapshot.range(&ks, (lower, upper));
+        let iter = self
+            .snapshot
+            .range(&ks, (byte_bound(&lower), byte_bound(&upper)));
         let limit = range.limit.unwrap_or(usize::MAX);
         let mut result = Vec::new();
 
         macro_rules! process {
             ($it:expr) => {
                 for item in $it {
+                    crate::range::visited();
                     let (k, v) = item.into_inner().map_err(io::Error::other)?;
                     let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
                     if range.is_beyond_far_end(&k_str) {
@@ -223,8 +217,6 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
     }
 
     fn keys_range(&self, table: &str, range: crate::KeyRange) -> Result<Vec<String>, io::Error> {
-        use core::ops::Bound as OB;
-
         if table == META_DELETED_KEYSPACE || self.deleted_tables.contains(table) {
             return Ok(Vec::new());
         }
@@ -236,24 +228,19 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
             .keyspace(table, || self.ks_options())
             .map_err(io::Error::other)?;
 
-        let lower = match &range.lower {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
         };
-        let upper = match &range.upper {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-        };
-
-        let iter = self.snapshot.range(&ks, (lower, upper));
+        let iter = self
+            .snapshot
+            .range(&ks, (byte_bound(&lower), byte_bound(&upper)));
         let lim = range.limit.unwrap_or(usize::MAX);
         let mut result: Vec<String> = Vec::new();
 
         macro_rules! process {
             ($it:expr) => {
                 for item in $it {
+                    crate::range::visited();
                     // `Guard::key` resolves only the key; under fjall
                     // key-value separation the value blob is never read,
                     // so this scan stays O(keys) regardless of value size.
@@ -409,65 +396,43 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
         table: &str,
         range: crate::KeyRange,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        use core::ops::Bound as OB;
-
-        if table == META_DELETED_KEYSPACE {
+        if !self.reads_table(table)? {
             return Ok(Vec::new());
         }
-        let table_s = table.to_string();
-        if self.tx_deleted_tables.contains(&table_s) {
+        let Some((lower, upper)) = range.scan_bounds() else {
             return Ok(Vec::new());
-        }
-        {
-            let guard = self
-                .global_deleted_tables
-                .read()
-                .map_err(|_| lock_poisoned())?;
-            if guard.contains(table) {
-                return Ok(Vec::new());
-            }
-        }
+        };
 
-        // Start with pending entries for this table (small overlay).
-        let mut map = self.pending.get(&table_s).cloned().unwrap_or_default();
+        // This transaction's own writes in the range: they shadow the
+        // snapshot's rows.
+        let mut merged = self.own_writes_between(table, &lower, &upper, Clone::clone);
 
-        // Native range scan over the snapshot, merging only keys not shadowed
-        // by the pending overlay.  When a `limit` is set we only need the
-        // first `limit + pending_len` in-range snapshot entries scanned in the
-        // result direction: at most `pending_len` pending keys can displace a
-        // snapshot key from the top-`limit`, so anything beyond that can never
-        // survive the final truncate.  This keeps a limited scan O(limit) in
-        // values materialised instead of O(range).
-        let pending_len = map.len();
-        let scan_cap = range.limit.map(|l| l.saturating_add(pending_len));
+        // The snapshot's rows in the range. With a `limit`, only the first
+        // `limit` plus as many as there are own writes, in the result's
+        // direction, can make the result: an own write displaces at most one
+        // of them. So a limited read materialises O(limit) values, not
+        // O(range).
+        let scan_cap = range.limit.map(|l| l.saturating_add(merged.len()));
         if self.db.keyspace_exists(table) {
             let ks = self
                 .db
                 .keyspace(table, || self.ks_options())
                 .map_err(io::Error::other)?;
 
-            let lower = match &range.lower {
-                crate::Bound::Unbounded => OB::Unbounded,
-                crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-                crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-            };
-            let upper = match &range.upper {
-                crate::Bound::Unbounded => OB::Unbounded,
-                crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-                crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-            };
-
-            let iter = self.snapshot.range(&ks, (lower, upper));
+            let iter = self
+                .snapshot
+                .range(&ks, (byte_bound(&lower), byte_bound(&upper)));
             let mut scanned: usize = 0;
             macro_rules! scan {
                 ($it:expr) => {
                     for item in $it {
+                        crate::range::visited();
                         let (k, v) = item.into_inner().map_err(io::Error::other)?;
                         let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
                         if !range.matches_prefix(&k_str) {
                             continue;
                         }
-                        map.entry(k_str).or_insert(Some(v.to_vec()));
+                        merged.entry(k_str).or_insert_with(|| Some(v.to_vec()));
                         scanned += 1;
                         if let Some(cap) = scan_cap
                             && scanned >= cap
@@ -483,75 +448,45 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
             }
         }
 
-        // Materialize: filter by full range (pending entries may fall outside)
-        // and apply direction + limit.
-        let mut result: Vec<(String, Vec<u8>)> = map
+        let present = merged
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .filter(|(k, _)| range.contains(k))
-            .collect();
-        result.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        if range.direction == crate::Direction::Reverse {
-            result.reverse();
-        }
-        if let Some(limit) = range.limit {
-            result.truncate(limit);
-        }
-        Ok(result)
+            .filter(|(k, _)| range.contains(k));
+        let limit = range.limit.unwrap_or(usize::MAX);
+        Ok(match range.direction {
+            crate::Direction::Forward => present.take(limit).collect(),
+            crate::Direction::Reverse => present.rev().take(limit).collect(),
+        })
     }
 
     fn keys_range(&self, table: &str, range: crate::KeyRange) -> Result<Vec<String>, io::Error> {
-        use core::ops::Bound as OB;
-
-        if table == META_DELETED_KEYSPACE {
+        if !self.reads_table(table)? {
             return Ok(Vec::new());
         }
-        let table_s = table.to_string();
-        if self.tx_deleted_tables.contains(&table_s) {
+        let Some((lower, upper)) = range.scan_bounds() else {
             return Ok(Vec::new());
-        }
-        {
-            let guard = self
-                .global_deleted_tables
-                .read()
-                .map_err(|_| lock_poisoned())?;
-            if guard.contains(table) {
-                return Ok(Vec::new());
-            }
-        }
+        };
 
-        // Pending overlay as a presence map (key -> is-present; a tombstone
-        // is `false`).  Reading only the key from the snapshot keeps value
-        // blobs untouched under key-value separation.
-        let mut present: HashMap<String, bool> = self
-            .pending
-            .get(&table_s)
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.is_some())).collect())
-            .unwrap_or_default();
-        let pending_len = present.len();
-        let scan_cap = range.limit.map(|l| l.saturating_add(pending_len));
+        // The own writes in the range as a presence map (a removal is
+        // `false`). Reading only the key from the snapshot keeps value blobs
+        // untouched under key-value separation. The scan is capped as
+        // `iter_range`'s is.
+        let mut present = self.own_writes_between(table, &lower, &upper, Option::is_some);
+        let scan_cap = range.limit.map(|l| l.saturating_add(present.len()));
         if self.db.keyspace_exists(table) {
             let ks = self
                 .db
                 .keyspace(table, || self.ks_options())
                 .map_err(io::Error::other)?;
 
-            let lower = match &range.lower {
-                crate::Bound::Unbounded => OB::Unbounded,
-                crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-                crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-            };
-            let upper = match &range.upper {
-                crate::Bound::Unbounded => OB::Unbounded,
-                crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-                crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-            };
-
-            let iter = self.snapshot.range(&ks, (lower, upper));
+            let iter = self
+                .snapshot
+                .range(&ks, (byte_bound(&lower), byte_bound(&upper)));
             let mut scanned: usize = 0;
             macro_rules! scan {
                 ($it:expr) => {
                     for item in $it {
+                        crate::range::visited();
                         let k = item.key().map_err(io::Error::other)?;
                         let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
                         if !range.matches_prefix(&k_str) {
@@ -573,19 +508,15 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
             }
         }
 
-        let mut result: Vec<String> = present
+        let keys = present
             .into_iter()
-            .filter_map(|(k, p)| if p { Some(k) } else { None })
-            .filter(|k| range.contains(k))
-            .collect();
-        result.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        if range.direction == crate::Direction::Reverse {
-            result.reverse();
-        }
-        if let Some(limit) = range.limit {
-            result.truncate(limit);
-        }
-        Ok(result)
+            .filter_map(|(k, p)| p.then_some(k))
+            .filter(|k| range.contains(k));
+        let limit = range.limit.unwrap_or(usize::MAX);
+        Ok(match range.direction {
+            crate::Direction::Forward => keys.take(limit).collect(),
+            crate::Direction::Reverse => keys.rev().take(limit).collect(),
+        })
     }
 
     // Native prefix scan with explicit pending+snapshot merge.  We
@@ -597,59 +528,84 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
     //   2. I/O is O(prefix) via fjall's native `Snapshot::prefix`,
     //      instead of O(table) for the default — important when the
     //      table holds many entries but the per-prefix slice is small.
+    //      The own writes are read over the prefix's range alone too.
     fn iter_from_prefix(
         &self,
         table: &str,
         prefix: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        if table == META_DELETED_KEYSPACE {
+        if !self.reads_table(table)? {
             return Ok(Vec::new());
         }
-        let table_s = table.to_string();
-        if self.tx_deleted_tables.contains(&table_s) {
+        let Some((lower, upper)) = crate::KeyRange::prefix(prefix).scan_bounds() else {
             return Ok(Vec::new());
-        }
-        {
-            let guard = self
-                .global_deleted_tables
-                .read()
-                .map_err(|_| lock_poisoned())?;
-            if guard.contains(table) {
-                return Ok(Vec::new());
-            }
-        }
+        };
 
-        // Pending overlay — keep only entries that match the prefix.
-        let mut map: HashMap<String, Option<Vec<u8>>> = self
-            .pending
-            .get(&table_s)
-            .map(|m| {
-                m.iter()
-                    .filter(|(k, _)| k.starts_with(prefix))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Own writes under the prefix; they shadow the snapshot.
+        let mut merged = self.own_writes_between(table, &lower, &upper, Clone::clone);
 
-        // Native prefix scan over the snapshot; pending entries shadow.
         if self.db.keyspace_exists(table) {
             let ks = self
                 .db
                 .keyspace(table, || self.ks_options())
                 .map_err(io::Error::other)?;
             for item in self.snapshot.prefix(&ks, prefix.as_bytes()) {
+                crate::range::visited();
                 let (k, v) = item.into_inner().map_err(io::Error::other)?;
                 let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
-                map.entry(k_str).or_insert(Some(v.to_vec()));
+                merged.entry(k_str).or_insert_with(|| Some(v.to_vec()));
             }
         }
 
-        let mut result: Vec<(String, Vec<u8>)> = map
+        Ok(merged
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect();
-        result.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(result)
+            .collect())
+    }
+}
+
+impl WriteTransaction {
+    /// Whether `table` can hold rows for this transaction: not the meta
+    /// keyspace, and not deleted, here or before the transaction began.
+    fn reads_table(&self, table: &str) -> Result<bool, io::Error> {
+        if table == META_DELETED_KEYSPACE || self.tx_deleted_tables.contains(table) {
+            return Ok(false);
+        }
+        let guard = self
+            .global_deleted_tables
+            .read()
+            .map_err(|_| lock_poisoned())?;
+        Ok(!guard.contains(table))
+    }
+
+    /// This transaction's own writes to `table` between `lower` and `upper`,
+    /// by key, each as `read` takes it from its value (`None` for a removal).
+    /// Only the writes in that range are read.
+    fn own_writes_between<T>(
+        &self,
+        table: &str,
+        lower: &crate::Bound,
+        upper: &crate::Bound,
+        read: impl Fn(&Option<Vec<u8>>) -> T,
+    ) -> BTreeMap<String, T> {
+        let Some(own) = self.pending.get(table) else {
+            return BTreeMap::new();
+        };
+        own.range::<str, _>((str_bound(lower), str_bound(upper)))
+            .map(|(k, v)| {
+                crate::range::visited();
+                (k.clone(), read(v))
+            })
+            .collect()
+    }
+}
+
+/// `bound` as a bound of a map keyed by `String`.
+fn str_bound(bound: &crate::Bound) -> core::ops::Bound<&str> {
+    match bound {
+        crate::Bound::Unbounded => core::ops::Bound::Unbounded,
+        crate::Bound::Included(k) => core::ops::Bound::Included(k.as_str()),
+        crate::Bound::Excluded(k) => core::ops::Bound::Excluded(k.as_str()),
     }
 }
 

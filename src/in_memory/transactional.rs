@@ -33,13 +33,66 @@ pub struct WriteTransaction {
     db: InMemoryDB,
     /// Point-in-time snapshot taken at `begin_write()`.
     snapshot: Store,
-    /// Buffered mutations: `None` means the key was deleted.
-    pending: HashMap<String, HashMap<String, Option<Vec<u8>>>>,
+    /// Buffered mutations, by table and key: `None` means the key was
+    /// deleted.
+    pending: HashMap<String, BTreeMap<String, Option<Vec<u8>>>>,
     /// Tables that have been entirely deleted within this transaction.
     deleted_tables: HashSet<String>,
 }
 
 impl WriteTransaction {
+    /// The rows of `table_name` in `range` as this transaction sees them,
+    /// each as `read` takes it from its value: the snapshot's, with this
+    /// transaction's own writes over them, in the range's direction and up to
+    /// its limit.
+    ///
+    /// Only the keys in the range are read, of the snapshot and of the own
+    /// writes. With a limit, only the first `limit` of the snapshot's rows,
+    /// plus as many as there are own writes, can make the result: an own
+    /// write displaces at most one of them.
+    fn range_rows<T>(
+        &self,
+        table_name: &str,
+        range: &KeyRange,
+        read: impl Fn(&Vec<u8>) -> T,
+    ) -> Vec<(String, T)> {
+        let Some(bounds) = super::std_range_bounds(range) else {
+            return Vec::new();
+        };
+        let mut merged: BTreeMap<String, Option<T>> = BTreeMap::new();
+        if let Some(own) = self.pending.get(table_name) {
+            for (k, v) in own.range(bounds.clone()) {
+                crate::range::visited();
+                merged.insert(k.clone(), v.as_ref().map(&read));
+            }
+        }
+        let scan_cap = range
+            .limit
+            .map_or(usize::MAX, |l| l.saturating_add(merged.len()));
+        if !self.deleted_tables.contains(table_name)
+            && let Some(table) = self.snapshot.get(table_name)
+        {
+            let mut merge = |(k, v): (&String, &Vec<u8>)| {
+                crate::range::visited();
+                merged.entry(k.clone()).or_insert_with(|| Some(read(v)));
+            };
+            let rows = table.range(bounds);
+            match range.direction {
+                crate::Direction::Forward => rows.take(scan_cap).for_each(&mut merge),
+                crate::Direction::Reverse => rows.rev().take(scan_cap).for_each(&mut merge),
+            }
+        }
+        let present = merged
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .filter(|(k, _)| range.contains(k));
+        let limit = range.limit.unwrap_or(usize::MAX);
+        match range.direction {
+            crate::Direction::Forward => present.take(limit).collect(),
+            crate::Direction::Reverse => present.rev().take(limit).collect(),
+        }
+    }
+
     /// Merge the snapshot and pending layers for `table_name`, respecting
     /// transaction-local deletions, into a single sorted [`Table`].
     fn materialize_table(&self, table_name: &str) -> Table {
@@ -193,8 +246,7 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
         table_name: &str,
         prefix: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        let table = self.materialize_table(table_name);
-        Ok(collect_prefix(&table, prefix))
+        Ok(self.range_rows(table_name, &KeyRange::prefix(prefix), Clone::clone))
     }
 
     fn iter_range(
@@ -202,64 +254,16 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
         table_name: &str,
         range: KeyRange,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        let table = self.materialize_table(table_name);
-        Ok(collect_range(&table, &range))
+        Ok(self.range_rows(table_name, &range, Clone::clone))
     }
 
     fn keys_range(&self, table_name: &str, range: KeyRange) -> Result<Vec<String>, io::Error> {
-        // Build a key-presence set without cloning any value bytes.
-        // `false` = pending tombstone, `true` = present (in snapshot or
-        // pending insert).
-        use std::collections::BTreeMap;
-        let mut present: BTreeMap<String, bool> = BTreeMap::new();
-        let table_deleted = self.deleted_tables.contains(table_name);
-        if !table_deleted && let Some(t) = self.snapshot.get(table_name) {
-            for k in t.keys() {
-                present.insert(k.clone(), true);
-            }
-        }
-        if let Some(pending) = self.pending.get(table_name) {
-            for (k, v) in pending {
-                present.insert(k.clone(), v.is_some());
-            }
-        }
-        // Apply the range with collect_range_keys-like logic on the key set.
-        let bounds = super::std_range_bounds(&range);
-        let limit = range.limit.unwrap_or(usize::MAX);
-        let mut out: Vec<String> = Vec::new();
-        let push = |k: &String, out: &mut Vec<String>| -> bool {
-            if range.is_beyond_far_end(k) {
-                return false;
-            }
-            if !range.matches_prefix(k) {
-                return true;
-            }
-            out.push(k.clone());
-            out.len() < limit
-        };
-        match range.direction {
-            crate::Direction::Forward => {
-                for (k, p) in present.range(bounds) {
-                    if !p {
-                        continue;
-                    }
-                    if !push(k, &mut out) {
-                        break;
-                    }
-                }
-            }
-            crate::Direction::Reverse => {
-                for (k, p) in present.range(bounds).rev() {
-                    if !p {
-                        continue;
-                    }
-                    if !push(k, &mut out) {
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(out)
+        // No value bytes are cloned.
+        Ok(self
+            .range_rows(table_name, &range, |_| ())
+            .into_iter()
+            .map(|(k, ())| k)
+            .collect())
     }
 
     fn contains_table(&self, table_name: &str) -> Result<bool, io::Error> {

@@ -1216,6 +1216,7 @@ impl KeyValueDB for RocksDB {
 
         let mut result = Vec::new();
         for item in iter {
+            crate::range::visited();
             let (k, v) = item.map_err(io::Error::other)?;
             if !k.starts_with(prefix_b) {
                 break;
@@ -1355,7 +1356,10 @@ pub(super) fn rocks_collect_range(
     cf: &impl rust_rocksdb::AsColumnFamilyRef,
     range: &crate::KeyRange,
 ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-    let mode = rocks_iterator_mode(range);
+    let Some((lower, upper)) = range.scan_bounds() else {
+        return Ok(Vec::new());
+    };
+    let mode = rocks_iterator_mode(range.direction, &lower, &upper);
     collect_rocks_range(db.iterator_cf(cf, mode), range)
 }
 
@@ -1365,23 +1369,28 @@ pub(super) fn rocks_collect_range_keys(
     cf: &impl rust_rocksdb::AsColumnFamilyRef,
     range: &crate::KeyRange,
 ) -> Result<Vec<String>, io::Error> {
-    let mode = rocks_iterator_mode(range);
+    let Some((lower, upper)) = range.scan_bounds() else {
+        return Ok(Vec::new());
+    };
+    let mode = rocks_iterator_mode(range.direction, &lower, &upper);
     collect_rocks_range_keys(db.iterator_cf(cf, mode), range)
 }
 
-/// Compute the initial seek position and direction for a [`crate::KeyRange`]
-/// on a RocksDB iterator.
-pub(super) fn rocks_iterator_mode(range: &crate::KeyRange) -> IteratorMode<'_> {
+/// The seek position and direction a scan between `lower` and `upper` (a
+/// range's [`scan_bounds`](crate::KeyRange::scan_bounds)) starts from: its
+/// lower bound going forward, its upper bound in reverse.
+pub(super) fn rocks_iterator_mode<'a>(
+    direction: crate::Direction,
+    lower: &'a crate::Bound,
+    upper: &'a crate::Bound,
+) -> IteratorMode<'a> {
     use rust_rocksdb::Direction as RocksDir;
-    match range.direction {
-        crate::Direction::Forward => match range.lower.key() {
+    match direction {
+        crate::Direction::Forward => match lower.key() {
             Some(k) => IteratorMode::From(k.as_bytes(), RocksDir::Forward),
-            None => match &range.prefix {
-                Some(p) => IteratorMode::From(p.as_bytes(), RocksDir::Forward),
-                None => IteratorMode::Start,
-            },
+            None => IteratorMode::Start,
         },
-        crate::Direction::Reverse => match range.upper.key() {
+        crate::Direction::Reverse => match upper.key() {
             Some(k) => IteratorMode::From(k.as_bytes(), RocksDir::Reverse),
             None => IteratorMode::End,
         },
@@ -1403,6 +1412,7 @@ where
     let mut result = Vec::new();
 
     for item in iter {
+        crate::range::visited();
         let (k, v) = item.map_err(io::Error::other)?;
         let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
         if !range.matches_lower(&k_str) {
@@ -1446,6 +1456,7 @@ where
     let mut result = Vec::new();
 
     for item in iter {
+        crate::range::visited();
         let (k, _v) = item.map_err(io::Error::other)?;
         let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
         if !range.matches_lower(&k_str) {

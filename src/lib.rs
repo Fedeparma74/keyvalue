@@ -296,6 +296,9 @@ pub mod local_storage;
 #[cfg(all(feature = "indexed-db", target_arch = "wasm32"))]
 pub mod indexed_db;
 
+#[cfg(all(test, feature = "transactional", not(target_arch = "wasm32")))]
+mod bounded_scan_tests;
+
 /// Conditional `Send + Sync` bound that is enforced on native targets with `std`
 /// but relaxed on `wasm32` or `no_std` environments.
 ///

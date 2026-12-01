@@ -28,6 +28,15 @@ fn lock_poisoned() -> io::Error {
     io::Error::other("RwLock poisoned")
 }
 
+/// `bound` as fjall reads a key range: on the bytes of the key.
+fn byte_bound(bound: &crate::Bound) -> core::ops::Bound<Vec<u8>> {
+    match bound {
+        crate::Bound::Unbounded => core::ops::Bound::Unbounded,
+        crate::Bound::Included(k) => core::ops::Bound::Included(k.as_bytes().to_vec()),
+        crate::Bound::Excluded(k) => core::ops::Bound::Excluded(k.as_bytes().to_vec()),
+    }
+}
+
 #[cfg(feature = "transactional")]
 mod transactional;
 
@@ -716,6 +725,7 @@ impl KeyValueDB for FjallDB {
         let mut result = Vec::new();
         let snapshot = inner.read_tx();
         for item in snapshot.prefix(&ks, prefix.as_bytes()) {
+            crate::range::visited();
             let (k, v) = item.into_inner().map_err(io::Error::other)?;
             let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
             result.push((k_str, v.to_vec()));
@@ -728,7 +738,6 @@ impl KeyValueDB for FjallDB {
         table: &str,
         range: crate::KeyRange,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        use core::ops::Bound as OB;
         use fjall::Readable;
 
         if table == META_DELETED_KEYSPACE {
@@ -748,17 +757,10 @@ impl KeyValueDB for FjallDB {
             .keyspace(table, || self.ks_options())
             .map_err(io::Error::other)?;
 
-        // Translate our Bound -> std::ops::Bound<Vec<u8>>.
-        let lower = match &range.lower {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
         };
-        let upper = match &range.upper {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-        };
+        let (lower, upper) = (byte_bound(&lower), byte_bound(&upper));
 
         let snapshot = inner.read_tx();
         let iter = snapshot.range(&ks, (lower, upper));
@@ -768,6 +770,7 @@ impl KeyValueDB for FjallDB {
         macro_rules! process {
             ($it:expr) => {
                 for item in $it {
+                    crate::range::visited();
                     let (k, v) = item.into_inner().map_err(io::Error::other)?;
                     let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
                     if range.is_beyond_far_end(&k_str) {
@@ -793,7 +796,6 @@ impl KeyValueDB for FjallDB {
     }
 
     fn keys_range(&self, table: &str, range: crate::KeyRange) -> Result<Vec<String>, io::Error> {
-        use core::ops::Bound as OB;
         use fjall::Readable;
 
         if table == META_DELETED_KEYSPACE {
@@ -813,16 +815,10 @@ impl KeyValueDB for FjallDB {
             .keyspace(table, || self.ks_options())
             .map_err(io::Error::other)?;
 
-        let lower = match &range.lower {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
         };
-        let upper = match &range.upper {
-            crate::Bound::Unbounded => OB::Unbounded,
-            crate::Bound::Included(k) => OB::Included(k.as_bytes().to_vec()),
-            crate::Bound::Excluded(k) => OB::Excluded(k.as_bytes().to_vec()),
-        };
+        let (lower, upper) = (byte_bound(&lower), byte_bound(&upper));
 
         let snapshot = inner.read_tx();
         let iter = snapshot.range(&ks, (lower, upper));
@@ -832,6 +828,7 @@ impl KeyValueDB for FjallDB {
         macro_rules! process {
             ($it:expr) => {
                 for item in $it {
+                    crate::range::visited();
                     // `Guard::key` skips the value blob under key-value
                     // separation.
                     let k = item.key().map_err(io::Error::other)?;

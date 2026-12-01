@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -60,7 +60,7 @@ impl Drop for ReadTransaction {
 pub struct WriteTransaction {
     db: Arc<Rocks>,
     snapshot: ManuallyDrop<SnapshotWithThreadMode<'static, Rocks>>,
-    pending: HashMap<String, HashMap<String, Option<Vec<u8>>>>,
+    pending: HashMap<String, BTreeMap<String, Option<Vec<u8>>>>,
     tx_deleted_tables: HashSet<String>,
     /// Tables deleted-then-re-populated within this transaction.  Their
     /// column family is dropped before the new inserts are applied so that
@@ -156,6 +156,7 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
 
         let mut result = Vec::new();
         for item in iter {
+            crate::range::visited();
             let (k, v) = item.map_err(io::Error::other)?;
             if !k.starts_with(prefix_b) {
                 break;
@@ -181,7 +182,10 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
             Some(cf) => cf,
             None => return Ok(Vec::new()),
         };
-        let mode = rocks_iterator_mode(&range);
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
+        };
+        let mode = rocks_iterator_mode(range.direction, &lower, &upper);
         collect_rocks_range(self.snapshot.iterator_cf(&cf, mode), &range)
     }
 
@@ -196,7 +200,10 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
             Some(cf) => cf,
             None => return Ok(Vec::new()),
         };
-        let mode = rocks_iterator_mode(&range);
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
+        };
+        let mode = rocks_iterator_mode(range.direction, &lower, &upper);
         collect_rocks_range_keys(self.snapshot.iterator_cf(&cf, mode), &range)
     }
 }
@@ -308,7 +315,11 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
             return Ok(Vec::new());
         }
 
-        let mut map = HashMap::new();
+        let Some((lower, upper)) = crate::KeyRange::prefix(prefix).scan_bounds() else {
+            return Ok(Vec::new());
+        };
+        // Own writes under the prefix; they shadow the snapshot.
+        let mut map = self.own_writes_between(&table_s, &lower, &upper, Clone::clone);
 
         if let Some(cf) = self.db.cf_handle(table) {
             let prefix_b = prefix.as_bytes();
@@ -316,29 +327,20 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
                 .snapshot
                 .iterator_cf(&cf, IteratorMode::From(prefix_b, Direction::Forward));
             for item in iter {
+                crate::range::visited();
                 let (k, v) = item.map_err(io::Error::other)?;
                 if !k.starts_with(prefix_b) {
                     break;
                 }
                 let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
-                map.insert(k_str, Some(v.to_vec()));
+                map.entry(k_str).or_insert_with(|| Some(v.to_vec()));
             }
         }
 
-        if let Some(pend) = self.pending.get(&table_s) {
-            for (k, v) in pend {
-                if k.starts_with(prefix) {
-                    map.insert(k.clone(), v.clone());
-                }
-            }
-        }
-
-        let mut result = map
+        Ok(map
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect::<Vec<_>>();
-        result.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(result)
+            .collect())
     }
 
     fn iter_range(
@@ -357,20 +359,23 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
             return Ok(Vec::new());
         }
 
-        // Overlay pending on top of a range-restricted snapshot scan.
-        let mut map = self.pending.get(&table_s).cloned().unwrap_or_default();
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
+        };
 
-        // With a `limit` set but no upper bound, `is_beyond_far_end` never
-        // fires, so cap the snapshot scan at `limit + pending_len` entries:
-        // at most `pending_len` pending keys can displace a snapshot key from
-        // the top-`limit`, so anything past that can never survive the final
+        // The own writes in the range, over a range-restricted snapshot scan.
+        let mut map = self.own_writes_between(&table_s, &lower, &upper, Clone::clone);
+
+        // With a `limit`, cap the snapshot scan at `limit + own writes`
+        // entries: an own write displaces at most one snapshot key from the
+        // top-`limit`, so anything past that can never survive the final
         // truncate.  Keeps a limited scan O(limit) instead of O(range).
-        let pending_len = map.len();
-        let scan_cap = range.limit.map(|l| l.saturating_add(pending_len));
+        let scan_cap = range.limit.map(|l| l.saturating_add(map.len()));
         if let Some(cf) = self.db.cf_handle(table) {
-            let mode = rocks_iterator_mode(&range);
+            let mode = rocks_iterator_mode(range.direction, &lower, &upper);
             let mut scanned: usize = 0;
             for item in self.snapshot.iterator_cf(&cf, mode) {
+                crate::range::visited();
                 let (k, v) = item.map_err(io::Error::other)?;
                 let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
                 if range.is_beyond_far_end(&k_str) {
@@ -379,7 +384,7 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
                 if !range.contains(&k_str) {
                     continue;
                 }
-                map.entry(k_str).or_insert(Some(v.to_vec()));
+                map.entry(k_str).or_insert_with(|| Some(v.to_vec()));
                 scanned += 1;
                 if let Some(cap) = scan_cap
                     && scanned >= cap
@@ -390,24 +395,18 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
         }
 
         // Materialize with range filter, direction and limit.
-        let mut result: Vec<(String, Vec<u8>)> = map
+        let present = map
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .filter(|(k, _)| range.contains(k))
-            .collect();
-        result.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        if range.direction == crate::Direction::Reverse {
-            result.reverse();
-        }
-        if let Some(limit) = range.limit {
-            result.truncate(limit);
-        }
-        Ok(result)
+            .filter(|(k, _)| range.contains(k));
+        let limit = range.limit.unwrap_or(usize::MAX);
+        Ok(match range.direction {
+            crate::Direction::Forward => present.take(limit).collect(),
+            crate::Direction::Reverse => present.rev().take(limit).collect(),
+        })
     }
 
     fn keys_range(&self, table: &str, range: crate::KeyRange) -> Result<Vec<String>, io::Error> {
-        use std::collections::HashMap;
-
         if table == DEFAULT_CF {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -418,24 +417,22 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
         if self.tx_deleted_tables.contains(&table_s) {
             return Ok(Vec::new());
         }
+        let Some((lower, upper)) = range.scan_bounds() else {
+            return Ok(Vec::new());
+        };
 
-        // Pending overlay as a presence map (key -> is-present; tombstones
-        // are `false`).  Snapshot scan only materialises keys; values are
-        // never copied.  scan_cap mirrors the iter_range optimisation: at
-        // most `pending_len` pending keys can displace a snapshot key from
-        // the top-`limit`.
-        let mut present: HashMap<String, bool> = self
-            .pending
-            .get(&table_s)
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.is_some())).collect())
-            .unwrap_or_default();
-        let pending_len = present.len();
-        let scan_cap = range.limit.map(|l| l.saturating_add(pending_len));
+        // The own writes in the range as a presence map (key -> is-present;
+        // removals are `false`).  Snapshot scan only materialises keys;
+        // values are never copied.  scan_cap mirrors the iter_range
+        // optimisation.
+        let mut present = self.own_writes_between(&table_s, &lower, &upper, Option::is_some);
+        let scan_cap = range.limit.map(|l| l.saturating_add(present.len()));
 
         if let Some(cf) = self.db.cf_handle(table) {
-            let mode = rocks_iterator_mode(&range);
+            let mode = rocks_iterator_mode(range.direction, &lower, &upper);
             let mut scanned: usize = 0;
             for item in self.snapshot.iterator_cf(&cf, mode) {
+                crate::range::visited();
                 let (k, _v) = item.map_err(io::Error::other)?;
                 let k_str = String::from_utf8(k.to_vec()).map_err(io::Error::other)?;
                 if range.is_beyond_far_end(&k_str) {
@@ -454,19 +451,47 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
             }
         }
 
-        let mut result: Vec<String> = present
+        let keys = present
             .into_iter()
-            .filter_map(|(k, p)| if p { Some(k) } else { None })
-            .filter(|k| range.contains(k))
-            .collect();
-        result.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        if range.direction == crate::Direction::Reverse {
-            result.reverse();
-        }
-        if let Some(limit) = range.limit {
-            result.truncate(limit);
-        }
-        Ok(result)
+            .filter_map(|(k, p)| p.then_some(k))
+            .filter(|k| range.contains(k));
+        let limit = range.limit.unwrap_or(usize::MAX);
+        Ok(match range.direction {
+            crate::Direction::Forward => keys.take(limit).collect(),
+            crate::Direction::Reverse => keys.rev().take(limit).collect(),
+        })
+    }
+}
+
+impl WriteTransaction {
+    /// This transaction's own writes to `table` between `lower` and `upper`,
+    /// by key, each as `read` takes it from its value (`None` for a removal).
+    /// Only the writes in that range are read.
+    fn own_writes_between<T>(
+        &self,
+        table: &str,
+        lower: &crate::Bound,
+        upper: &crate::Bound,
+        read: impl Fn(&Option<Vec<u8>>) -> T,
+    ) -> BTreeMap<String, T> {
+        let Some(own) = self.pending.get(table) else {
+            return BTreeMap::new();
+        };
+        own.range::<str, _>((str_bound(lower), str_bound(upper)))
+            .map(|(k, v)| {
+                crate::range::visited();
+                (k.clone(), read(v))
+            })
+            .collect()
+    }
+}
+
+/// `bound` as a bound of a map keyed by `String`.
+fn str_bound(bound: &crate::Bound) -> std::ops::Bound<&str> {
+    match bound {
+        crate::Bound::Unbounded => std::ops::Bound::Unbounded,
+        crate::Bound::Included(k) => std::ops::Bound::Included(k.as_str()),
+        crate::Bound::Excluded(k) => std::ops::Bound::Excluded(k.as_str()),
     }
 }
 

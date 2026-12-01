@@ -20,7 +20,10 @@ use tokio::sync::RwLock;
 
 use crate::{
     AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncTransactionalKVDB,
-    indexed_db::{CommandRequestClosure, CommandResponse, indexed_db_error_to_io_error},
+    indexed_db::{
+        CommandRequestClosure, CommandResponse, IdbBounds, idb_bounds,
+        indexed_db_error_to_io_error, keys_between, read_between, rows_between,
+    },
 };
 
 use super::IndexedDB;
@@ -216,17 +219,23 @@ impl<'a> AsyncKVReadTransaction<'a> for ReadTransaction {
         table_name: &str,
         range: crate::KeyRange,
     ) -> io::Result<Vec<(String, Vec<u8>)>> {
-        // IndexedDB is read through `getAll` over the actor protocol, which
-        // exposes no server-side range scan, so the store is fetched and the
-        // range applied client-side.  Spelled out here rather than inherited
-        // from a trait default so the cost is visible at the implementation
-        // that pays it; `keys_range` below fetches keys only and is cheaper
-        // whenever values are not needed.
-        let items = match &range.prefix {
-            Some(p) => self.iter_from_prefix(table_name, p.as_str()).await?,
-            None => self.iter(table_name).await?,
+        // IndexedDB reads the range's bounds (see `idb_bounds`); the range is
+        // then applied to what it returns.
+        let Some(bounds) = idb_bounds(&range) else {
+            return Ok(Vec::new());
         };
+        let items = read_between(&self.command_request_sender, table_name, bounds, true).await?;
         Ok(crate::apply_range_in_memory(items, &range))
+    }
+
+    // The trait's default reads the whole store; a prefix read is the
+    // prefix's key range.
+    async fn iter_from_prefix(
+        &self,
+        table_name: &str,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        AsyncKVReadTransaction::iter_range(self, table_name, crate::KeyRange::prefix(prefix)).await
     }
 
     async fn keys_range(
@@ -234,64 +243,17 @@ impl<'a> AsyncKVReadTransaction<'a> for ReadTransaction {
         table_name: &str,
         range: crate::KeyRange,
     ) -> io::Result<Vec<String>> {
-        // Native key-only fetch via IDB `getAllKeys`, then apply the range
-        // client-side.  No value blobs are touched.
-        let keys = read_all_keys(&self.command_request_sender, table_name).await?;
+        // The keys between the range's bounds (IDB `getAllKeys`), then the
+        // range applied to them.  No value blobs are touched.
+        let Some(bounds) = idb_bounds(&range) else {
+            return Ok(Vec::new());
+        };
+        let keys = read_between(&self.command_request_sender, table_name, bounds, false)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         Ok(keys_apply_range(keys, &range))
-    }
-}
-
-/// Dispatches a read-only `getAllKeys` command via the actor channel and
-/// returns the raw key list.  Shared by read and write transactional
-/// `keys_range` implementations.
-async fn read_all_keys(
-    sender: &UnboundedSender<(CommandRequestClosure, oneshot::Sender<CommandResponse>)>,
-    table_name: &str,
-) -> io::Result<Vec<String>> {
-    let table_name = table_name.to_string();
-    let keys_closure = move |db: Rc<RwLock<Database>>| {
-        let table_name = table_name.clone();
-        async move {
-            let db = db.read().await;
-            let table_name = table_name.to_string();
-            let keys = match db
-                .transaction(&[&table_name])
-                .run::<_, Infallible>(move |tx: Transaction<Infallible>| async move {
-                    let table = tx.object_store(&table_name)?;
-                    let raw = table.get_all_keys(None).await?;
-                    Ok(raw
-                        .into_iter()
-                        .map(|k| k.as_string().unwrap_or_default())
-                        .collect::<Vec<_>>())
-                })
-                .await
-                .map_err(indexed_db_error_to_io_error)
-            {
-                Ok(keys) => keys,
-                Err(e) => {
-                    if e.kind() == io::ErrorKind::NotFound {
-                        return Ok(CommandResponse::Keys(Vec::new()));
-                    } else {
-                        return Err(e);
-                    }
-                }
-            };
-            Ok::<_, io::Error>(CommandResponse::Keys(keys))
-        }
-        .boxed_local()
-    };
-
-    let (response_sender, response_receiver) = oneshot::channel();
-    sender
-        .unbounded_send((Box::new(keys_closure), response_sender))
-        .map_err(|_| io::Error::other("Failed to send command request"))?;
-    let response = response_receiver
-        .await
-        .map_err(|_| io::Error::other("Failed to receive command response"))?;
-    match response {
-        CommandResponse::Keys(keys) => Ok(keys),
-        CommandResponse::Error(e) => Err(e),
-        _ => Err(io::Error::other("Unexpected response type")),
     }
 }
 
@@ -325,8 +287,10 @@ enum TableRead {
     Get(String),
     /// Every key and its value.
     Iter,
-    /// Every key.
-    Keys,
+    /// The keys and their values between the bounds.
+    Rows(IdbBounds),
+    /// The keys between the bounds.
+    Keys(IdbBounds),
 }
 
 impl TableRead {
@@ -334,8 +298,8 @@ impl TableRead {
     fn empty(&self) -> CommandResponse {
         match self {
             TableRead::Get(_) => CommandResponse::Get(None),
-            TableRead::Iter => CommandResponse::Iter(Vec::new()),
-            TableRead::Keys => CommandResponse::Keys(Vec::new()),
+            TableRead::Iter | TableRead::Rows(_) => CommandResponse::Iter(Vec::new()),
+            TableRead::Keys(_) => CommandResponse::Keys(Vec::new()),
         }
     }
 
@@ -362,14 +326,8 @@ impl TableRead {
                 }
                 CommandResponse::Iter(key_values)
             }
-            TableRead::Keys => CommandResponse::Keys(
-                store
-                    .get_all_keys(None)
-                    .await?
-                    .into_iter()
-                    .map(|key| key.as_string().unwrap_or_default())
-                    .collect(),
-            ),
+            TableRead::Rows(bounds) => CommandResponse::Iter(rows_between(store, bounds).await?),
+            TableRead::Keys(bounds) => CommandResponse::Keys(keys_between(store, bounds).await?),
         })
     }
 }
@@ -612,17 +570,28 @@ impl<'a> AsyncKVReadTransaction<'a> for WriteTransaction {
         table_name: &str,
         range: crate::KeyRange,
     ) -> io::Result<Vec<(String, Vec<u8>)>> {
-        // IndexedDB is read through `getAll` over the actor protocol, which
-        // exposes no server-side range scan, so the store is fetched and the
-        // range applied client-side.  Spelled out here rather than inherited
-        // from a trait default so the cost is visible at the implementation
-        // that pays it; `keys_range` below fetches keys only and is cheaper
+        // The staged writes are replayed and IndexedDB reads the range's
+        // bounds (see `idb_bounds`); the range is then applied to what it
+        // returns.  `keys_range` below fetches keys only and is cheaper
         // whenever values are not needed.
-        let items = match &range.prefix {
-            Some(p) => self.iter_from_prefix(table_name, p.as_str()).await?,
-            None => self.iter(table_name).await?,
+        let Some(bounds) = idb_bounds(&range) else {
+            return Ok(Vec::new());
         };
-        Ok(crate::apply_range_in_memory(items, &range))
+        let read = StagedRead::Table(table_name.to_string(), TableRead::Rows(bounds));
+        match self.staged_read(read).await? {
+            CommandResponse::Iter(items) => Ok(crate::apply_range_in_memory(items, &range)),
+            _ => Err(io::Error::other("Unexpected response type")),
+        }
+    }
+
+    // The trait's default reads the whole store; a prefix read is the
+    // prefix's key range.
+    async fn iter_from_prefix(
+        &self,
+        table_name: &str,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        AsyncKVReadTransaction::iter_range(self, table_name, crate::KeyRange::prefix(prefix)).await
     }
 
     async fn keys_range(
@@ -630,8 +599,12 @@ impl<'a> AsyncKVReadTransaction<'a> for WriteTransaction {
         table_name: &str,
         range: crate::KeyRange,
     ) -> io::Result<Vec<String>> {
-        // Reads keys only (`getAllKeys`), then applies the range client-side.
-        let read = StagedRead::Table(table_name.to_string(), TableRead::Keys);
+        // Reads the keys between the range's bounds only (`getAllKeys`), then
+        // applies the range client-side.
+        let Some(bounds) = idb_bounds(&range) else {
+            return Ok(Vec::new());
+        };
+        let read = StagedRead::Table(table_name.to_string(), TableRead::Keys(bounds));
         match self.staged_read(read).await? {
             CommandResponse::Keys(keys) => Ok(keys_apply_range(keys, &range)),
             _ => Err(io::Error::other("Unexpected response type")),

@@ -37,46 +37,39 @@ pub(crate) fn lock_poisoned() -> io::Error {
     io::Error::other("InMemoryDB RwLock poisoned")
 }
 
-/// Produce the `std::ops::Bound` tuple corresponding to a [`KeyRange`].
-pub(crate) fn std_range_bounds(range: &KeyRange) -> (StdBound<String>, StdBound<String>) {
-    let lower = match &range.lower {
+/// The `std::ops::Bound` tuple a [`KeyRange`] is read between (see
+/// [`KeyRange::scan_bounds`]); `None` when no key lies in it.
+pub(crate) fn std_range_bounds(range: &KeyRange) -> Option<(StdBound<String>, StdBound<String>)> {
+    let (lower, upper) = range.scan_bounds()?;
+    Some((std_bound(lower), std_bound(upper)))
+}
+
+fn std_bound(bound: Bound) -> StdBound<String> {
+    match bound {
         Bound::Unbounded => StdBound::Unbounded,
-        Bound::Included(k) => StdBound::Included(k.clone()),
-        Bound::Excluded(k) => StdBound::Excluded(k.clone()),
-    };
-    let upper = match &range.upper {
-        Bound::Unbounded => StdBound::Unbounded,
-        Bound::Included(k) => StdBound::Included(k.clone()),
-        Bound::Excluded(k) => StdBound::Excluded(k.clone()),
-    };
-    (lower, upper)
+        Bound::Included(k) => StdBound::Included(k),
+        Bound::Excluded(k) => StdBound::Excluded(k),
+    }
 }
 
 /// Walks a sorted [`Table`] yielding entries whose key starts with
-/// `prefix`, using the BTreeMap's natural ordering so iteration stops at
-/// the first non-match.
+/// `prefix`, reading the keys under the prefix alone.
 pub(crate) fn collect_prefix(table: &Table, prefix: &str) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
-    let start: StdBound<&str> = StdBound::Included(prefix);
-    let end: StdBound<&str> = StdBound::Unbounded;
-    for (k, v) in table.range::<str, _>((start, end)) {
-        if !k.starts_with(prefix) {
-            break;
-        }
-        out.push((k.clone(), v.clone()));
-    }
-    out
+    collect_range(table, &KeyRange::prefix(prefix))
 }
 
 /// Walks a sorted [`Table`] honouring a [`KeyRange`] (bounds, prefix,
 /// direction, limit).  Shared between the non-transactional and
 /// transactional in-memory backends.
 pub(crate) fn collect_range(table: &Table, range: &KeyRange) -> Vec<(String, Vec<u8>)> {
-    let bounds = std_range_bounds(range);
+    let Some(bounds) = std_range_bounds(range) else {
+        return Vec::new();
+    };
     let limit = range.limit.unwrap_or(usize::MAX);
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
 
     let push = |k: &String, v: &Vec<u8>, out: &mut Vec<(String, Vec<u8>)>| -> bool {
+        crate::range::visited();
         if range.is_beyond_far_end(k) {
             return false;
         }
@@ -109,11 +102,14 @@ pub(crate) fn collect_range(table: &Table, range: &KeyRange) -> Vec<(String, Vec
 
 /// Key-only counterpart of [`collect_range`] — never clones values.
 pub(crate) fn collect_range_keys(table: &Table, range: &KeyRange) -> Vec<String> {
-    let bounds = std_range_bounds(range);
+    let Some(bounds) = std_range_bounds(range) else {
+        return Vec::new();
+    };
     let limit = range.limit.unwrap_or(usize::MAX);
     let mut out: Vec<String> = Vec::new();
 
     let push = |k: &String, out: &mut Vec<String>| -> bool {
+        crate::range::visited();
         if range.is_beyond_far_end(k) {
             return false;
         }

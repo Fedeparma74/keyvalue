@@ -39,7 +39,7 @@ use futures::{
     FutureExt, StreamExt,
     channel::{mpsc::UnboundedSender, oneshot},
 };
-use indexed_db::{Database, Factory, Transaction, VersionChangeEvent};
+use indexed_db::{Database, Factory, ObjectStore, Transaction, VersionChangeEvent};
 use js_sys::{Uint8Array, wasm_bindgen::JsValue};
 use tokio::sync::RwLock;
 
@@ -77,6 +77,152 @@ enum CommandResponse {
     #[cfg(feature = "test-wasm")]
     CloseConnection,
     Error(std::io::Error),
+}
+
+/// The channel commands reach the connection's task through.
+type CommandSender = UnboundedSender<(CommandRequestClosure, oneshot::Sender<CommandResponse>)>;
+
+/// The bounds IndexedDB reads a key range between: both open for a read of
+/// the whole store.
+type IdbBounds = (std::ops::Bound<String>, std::ops::Bound<String>);
+
+/// The bounds IndexedDB reads `range` between (see
+/// [`crate::KeyRange::scan_bounds`]); `None` when the range holds no key, so
+/// that nothing is read.
+///
+/// IndexedDB orders string keys by their UTF-16 code units, this crate by
+/// their UTF-8 bytes. The two orders agree on any two strings one of which
+/// has every character below U+E000: compared with any other character, such
+/// a character sorts by scalar value in both. A bound with a character from
+/// U+E000 up is left open, so the read covers the range in either order; the
+/// keys read are then filtered and ordered as this crate orders them.
+fn idb_bounds(range: &crate::KeyRange) -> Option<IdbBounds> {
+    fn idb_bound(bound: crate::Bound) -> std::ops::Bound<String> {
+        let orders_alike = |key: &str| key.chars().all(|c| c < '\u{E000}');
+        match bound {
+            crate::Bound::Included(key) if orders_alike(&key) => std::ops::Bound::Included(key),
+            crate::Bound::Excluded(key) if orders_alike(&key) => std::ops::Bound::Excluded(key),
+            _ => std::ops::Bound::Unbounded,
+        }
+    }
+    let (lower, upper) = range.scan_bounds()?;
+    Some((idb_bound(lower), idb_bound(upper)))
+}
+
+/// `bounds` as an IndexedDB key range; `None` for the whole store, which
+/// IndexedDB reads with no range.
+fn js_range(bounds: IdbBounds) -> Option<(std::ops::Bound<JsValue>, std::ops::Bound<JsValue>)> {
+    use std::ops::Bound;
+    let js = |bound: Bound<String>| match bound {
+        Bound::Unbounded => Bound::Unbounded,
+        Bound::Included(key) => Bound::Included(JsValue::from(key)),
+        Bound::Excluded(key) => Bound::Excluded(JsValue::from(key)),
+    };
+    match bounds {
+        (Bound::Unbounded, Bound::Unbounded) => None,
+        (lower, upper) => Some((js(lower), js(upper))),
+    }
+}
+
+/// The keys of `store` between `bounds`, in IndexedDB's order. No value is
+/// read.
+async fn keys_between(
+    store: &ObjectStore<Infallible>,
+    bounds: IdbBounds,
+) -> Result<Vec<String>, indexed_db::Error<Infallible>> {
+    let keys = match js_range(bounds) {
+        None => store.get_all_keys(None).await?,
+        Some(range) => store.get_all_keys_in(range, None).await?,
+    };
+    Ok(keys
+        .into_iter()
+        .map(|key| {
+            crate::range::visited();
+            key.as_string().unwrap_or_default()
+        })
+        .collect())
+}
+
+/// The keys and values of `store` between `bounds`, in IndexedDB's order:
+/// two bulk reads in the caller's transaction, which see the same rows.
+async fn rows_between(
+    store: &ObjectStore<Infallible>,
+    bounds: IdbBounds,
+) -> Result<Vec<(String, Vec<u8>)>, indexed_db::Error<Infallible>> {
+    let (keys, values) = match js_range(bounds) {
+        None => (store.get_all_keys(None).await?, store.get_all(None).await?),
+        Some(range) => (
+            store.get_all_keys_in(range.clone(), None).await?,
+            store.get_all_in(range, None).await?,
+        ),
+    };
+    Ok(keys
+        .into_iter()
+        .zip(values)
+        .map(|(key, value)| {
+            crate::range::visited();
+            (
+                key.as_string().unwrap_or_default(),
+                Uint8Array::from(value).to_vec(),
+            )
+        })
+        .collect())
+}
+
+/// Reads the rows of `table_name` between `bounds` in a read-only
+/// transaction run through the command channel: with their values, or with
+/// empty ones when `values` is false. A table with no store holds nothing.
+async fn read_between(
+    sender: &CommandSender,
+    table_name: &str,
+    bounds: IdbBounds,
+    values: bool,
+) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let table_name = table_name.to_string();
+    let read_closure = move |db: Rc<RwLock<Database>>| {
+        let table_name = table_name.clone();
+        let bounds = bounds.clone();
+        async move {
+            let db = db.read().await;
+            let table_name = table_name.to_string();
+            let rows = match db
+                .transaction(&[&table_name])
+                .run::<_, Infallible>(move |tx: Transaction<Infallible>| async move {
+                    let store = tx.object_store(&table_name)?;
+                    if values {
+                        rows_between(&store, bounds).await
+                    } else {
+                        Ok(keys_between(&store, bounds)
+                            .await?
+                            .into_iter()
+                            .map(|key| (key, Vec::new()))
+                            .collect())
+                    }
+                })
+                .await
+                .map_err(indexed_db_error_to_io_error)
+            {
+                Ok(rows) => rows,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            Ok::<_, io::Error>(CommandResponse::Iter(rows))
+        }
+        .boxed_local()
+    };
+
+    let (response_sender, response_receiver) = oneshot::channel();
+    sender
+        .unbounded_send((Box::new(read_closure), response_sender))
+        .map_err(|_| io::Error::other("Failed to send command request"))?;
+    match response_receiver
+        .await
+        .map_err(|_| io::Error::other("Failed to receive command response"))?
+    {
+        CommandResponse::Iter(rows) => Ok(rows),
+        CommandResponse::Error(e) => Err(e),
+        _ => Err(io::Error::other("Unexpected response type")),
+    }
 }
 
 /// Configuration for an [`IndexedDB`] instance.
@@ -540,15 +686,23 @@ impl AsyncKeyValueDB for IndexedDB {
         table_name: &str,
         range: crate::KeyRange,
     ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
-        // IndexedDB is read here through `getAll`, which has no ranged form in
-        // this actor protocol, so the store is fetched and the range applied
-        // afterwards. Written out rather than inherited from a trait default,
-        // so the cost is visible at the implementation that pays it.
-        let items = match &range.prefix {
-            Some(p) => AsyncKeyValueDB::iter_from_prefix(self, table_name, p.as_str()).await?,
-            None => AsyncKeyValueDB::iter(self, table_name).await?,
+        // IndexedDB reads the range's bounds (see `idb_bounds`); the range is
+        // then applied to what it returns.
+        let Some(bounds) = idb_bounds(&range) else {
+            return Ok(Vec::new());
         };
+        let items = read_between(&self.command_request_sender, table_name, bounds, true).await?;
         Ok(crate::apply_range_in_memory(items, &range))
+    }
+
+    // The trait's default reads the whole store; a prefix read is the
+    // prefix's key range.
+    async fn iter_from_prefix(
+        &self,
+        table_name: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
+        AsyncKeyValueDB::iter_range(self, table_name, crate::KeyRange::prefix(prefix)).await
     }
 
     async fn iter(&self, table_name: &str) -> Result<Vec<(String, Vec<u8>)>, io::Error> {
@@ -812,10 +966,12 @@ impl AsyncKeyValueDB for IndexedDB {
         table_name: &str,
         range: crate::KeyRange,
     ) -> Result<Vec<String>, io::Error> {
-        // Reuse the value-free `keys` path (IndexedDB `getAllKeys`), then
-        // apply the range client-side — no object values are fetched.
-        let keys = crate::AsyncKeyValueDB::keys(self, table_name).await?;
-        let items: Vec<(String, Vec<u8>)> = keys.into_iter().map(|k| (k, Vec::new())).collect();
+        // The keys between the range's bounds (IndexedDB `getAllKeys`), then
+        // the range applied to them — no object values are fetched.
+        let Some(bounds) = idb_bounds(&range) else {
+            return Ok(Vec::new());
+        };
+        let items = read_between(&self.command_request_sender, table_name, bounds, false).await?;
         Ok(crate::apply_range_in_memory(items, &range)
             .into_iter()
             .map(|(k, _)| k)
@@ -997,5 +1153,180 @@ where
         | indexed_db::Error::Other { .. }
         | indexed_db::Error::User(_) => io::Error::other(format!("{:?}", e)),
         e => io::Error::other(format!("{:?}", e)),
+    }
+}
+
+#[cfg(all(test, feature = "transactional"))]
+mod bounded_read_tests {
+    //! A read of the keys under a prefix asks IndexedDB for the keys of its
+    //! range alone, however many keys the store holds before and after it:
+    //! the database's own reads, a read transaction's, and a write
+    //! transaction's over the writes it has staged.
+
+    use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+
+    use super::IndexedDB;
+    use crate::{
+        AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB,
+        KeyRange, range::visits, transactional::WriteOp,
+    };
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    const TABLE: &str = "by_prefix";
+    const PREFIX: &str = "b:";
+    const UNDER: [&str; 3] = ["b:1", "b:2", "b:3"];
+
+    fn keys(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| key.to_string()).collect()
+    }
+
+    /// `read`'s answer, checked against `want`, and the keys IndexedDB
+    /// returned to it.
+    macro_rules! assert_visits {
+        ($what:expr, $visited:expr, $want:expr, $read:expr) => {{
+            visits::take();
+            let got: Vec<String> = $read;
+            assert_eq!(got, keys(&$want), "{}", $what);
+            assert_eq!(visits::take(), $visited, "{}: keys read", $what);
+        }};
+    }
+
+    #[wasm_bindgen_test]
+    async fn prefix_reads_ask_indexed_db_for_the_prefix_alone() {
+        let db = IndexedDB::open("keyvalue-bounded-reads").await.unwrap();
+        AsyncKeyValueDB::clear(&db).await.unwrap();
+        let mut seed = Vec::new();
+        for i in 0..300 {
+            for key in [format!("a{i:04}"), format!("c{i:04}")] {
+                seed.push(WriteOp::Insert {
+                    table_name: TABLE.to_string(),
+                    key,
+                    value: b"around".to_vec(),
+                });
+            }
+        }
+        for key in ["b", "b;"].into_iter().chain(UNDER) {
+            seed.push(WriteOp::Insert {
+                table_name: TABLE.to_string(),
+                key: key.to_string(),
+                value: b"near".to_vec(),
+            });
+        }
+        db.begin_write()
+            .await
+            .unwrap()
+            .batch_commit(seed)
+            .await
+            .unwrap();
+
+        let rows = |rows: Vec<(String, Vec<u8>)>| -> Vec<String> {
+            rows.into_iter().map(|(key, _)| key).collect()
+        };
+
+        assert_visits!(
+            "keys_range",
+            3,
+            UNDER,
+            AsyncKeyValueDB::keys_range(&db, TABLE, KeyRange::prefix(PREFIX))
+                .await
+                .unwrap()
+        );
+        assert_visits!(
+            "iter_range, reverse",
+            3,
+            ["b:3", "b:2", "b:1"],
+            rows(
+                AsyncKeyValueDB::iter_range(&db, TABLE, KeyRange::prefix(PREFIX).reverse())
+                    .await
+                    .unwrap()
+            )
+        );
+        assert_visits!(
+            "iter_from_prefix",
+            3,
+            UNDER,
+            rows(
+                AsyncKeyValueDB::iter_from_prefix(&db, TABLE, PREFIX)
+                    .await
+                    .unwrap()
+            )
+        );
+        assert_visits!(
+            "keys_range, a prefix set with no bound",
+            3,
+            UNDER,
+            AsyncKeyValueDB::keys_range(&db, TABLE, KeyRange::all().with_prefix(PREFIX))
+                .await
+                .unwrap()
+        );
+
+        let read = db.begin_read().await.unwrap();
+        assert_visits!(
+            "read transaction: keys_range",
+            3,
+            UNDER,
+            read.keys_range(TABLE, KeyRange::prefix(PREFIX))
+                .await
+                .unwrap()
+        );
+        assert_visits!(
+            "read transaction: iter_range, limited",
+            3,
+            ["b:1", "b:2"],
+            rows(
+                read.iter_range(TABLE, KeyRange::prefix(PREFIX).with_limit(2))
+                    .await
+                    .unwrap()
+            )
+        );
+        assert_visits!(
+            "read transaction: iter_from_prefix",
+            3,
+            UNDER,
+            rows(read.iter_from_prefix(TABLE, PREFIX).await.unwrap())
+        );
+        drop(read);
+
+        let mut write = db.begin_write().await.unwrap();
+        for i in 0..10 {
+            write
+                .insert(TABLE, &format!("a9{i:04}"), b"around")
+                .await
+                .unwrap();
+            write
+                .insert(TABLE, &format!("c9{i:04}"), b"around")
+                .await
+                .unwrap();
+        }
+        write.insert(TABLE, "b:4", b"near").await.unwrap();
+        write.remove(TABLE, "b:1").await.unwrap();
+        assert_visits!(
+            "write transaction: keys_range",
+            3,
+            ["b:2", "b:3", "b:4"],
+            write
+                .keys_range(TABLE, KeyRange::prefix(PREFIX))
+                .await
+                .unwrap()
+        );
+        assert_visits!(
+            "write transaction: iter_range, reverse",
+            3,
+            ["b:4", "b:3", "b:2"],
+            rows(
+                write
+                    .iter_range(TABLE, KeyRange::prefix(PREFIX).reverse())
+                    .await
+                    .unwrap()
+            )
+        );
+        assert_visits!(
+            "write transaction: iter_from_prefix",
+            3,
+            ["b:2", "b:3", "b:4"],
+            rows(write.iter_from_prefix(TABLE, PREFIX).await.unwrap())
+        );
+        write.abort().await.unwrap();
     }
 }

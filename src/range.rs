@@ -101,9 +101,21 @@ impl KeyRange {
     }
 
     /// Range restricted to keys starting with `prefix`.
+    ///
+    /// The range carries the prefix's bounds as well: it starts at `prefix`
+    /// and ends before the first key past every key that starts with it, so
+    /// a backend that reads a range from its bounds reads the keys under the
+    /// prefix alone.
     pub fn prefix(prefix: impl Into<String>) -> Self {
+        let prefix = prefix.into();
+        let upper = match prefix_successor(&prefix) {
+            Some(successor) => Bound::Excluded(successor),
+            None => Bound::Unbounded,
+        };
         Self {
-            prefix: Some(prefix.into()),
+            lower: Bound::Included(prefix.clone()),
+            upper,
+            prefix: Some(prefix),
             ..Self::default()
         }
     }
@@ -226,6 +238,136 @@ impl KeyRange {
     fn is_before_prefix_reverse(&self, key: &str) -> bool {
         matches!(&self.prefix, Some(p) if key < p.as_str())
     }
+
+    /// The bounds a backend reads this range between: [`lower`](Self::lower)
+    /// and [`upper`](Self::upper), narrowed to the keys under
+    /// [`prefix`](Self::prefix) where there is one, whatever bounds the
+    /// range was built with. `None` when the bounds leave no key between
+    /// them, so that nothing is read.
+    ///
+    /// Read by the backends, each compiled behind its own feature.
+    #[cfg_attr(
+        not(any(
+            feature = "in-memory",
+            feature = "redb",
+            feature = "fjall",
+            feature = "rocksdb",
+            feature = "sqlite",
+            all(feature = "indexed-db", target_arch = "wasm32")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn scan_bounds(&self) -> Option<(Bound, Bound)> {
+        /// The narrower of two lower bounds.
+        fn tighter_lower(a: Bound, b: Bound) -> Bound {
+            match (a.key(), b.key()) {
+                (None, _) => b,
+                (_, None) => a,
+                (Some(ka), Some(kb)) => match cmp_keys(ka, kb) {
+                    Ordering::Greater => a,
+                    Ordering::Less => b,
+                    Ordering::Equal if matches!(a, Bound::Excluded(_)) => a,
+                    Ordering::Equal => b,
+                },
+            }
+        }
+
+        /// The narrower of two upper bounds.
+        fn tighter_upper(a: Bound, b: Bound) -> Bound {
+            match (a.key(), b.key()) {
+                (None, _) => b,
+                (_, None) => a,
+                (Some(ka), Some(kb)) => match cmp_keys(ka, kb) {
+                    Ordering::Less => a,
+                    Ordering::Greater => b,
+                    Ordering::Equal if matches!(a, Bound::Excluded(_)) => a,
+                    Ordering::Equal => b,
+                },
+            }
+        }
+
+        let mut lower = self.lower.clone();
+        let mut upper = self.upper.clone();
+        if let Some(prefix) = &self.prefix {
+            lower = tighter_lower(lower, Bound::Included(prefix.clone()));
+            if let Some(successor) = prefix_successor(prefix) {
+                upper = tighter_upper(upper, Bound::Excluded(successor));
+            }
+        }
+        let empty = match (&lower, &upper) {
+            (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+            (Bound::Included(low), Bound::Included(high)) => low > high,
+            (
+                Bound::Included(low) | Bound::Excluded(low),
+                Bound::Included(high) | Bound::Excluded(high),
+            ) => low >= high,
+        };
+        (!empty).then_some((lower, upper))
+    }
+}
+
+/// The first string past every string that starts with `prefix`, in the
+/// byte-wise order of keys: `prefix` with its last character replaced by the
+/// next one, once the trailing characters that have no next one are dropped.
+/// `None` where no string is past them all: `prefix` is empty, or made of
+/// `char::MAX` alone.
+///
+/// UTF-8 orders characters by scalar value and no character lies between one
+/// and the next, so every key under `prefix` sorts before the successor, and
+/// every other key that sorts after `prefix` sorts at or after it.
+pub(crate) fn prefix_successor(prefix: &str) -> Option<String> {
+    prefix.char_indices().rev().find_map(|(at, last)| {
+        let next = match last {
+            char::MAX => return None,
+            '\u{D7FF}' => '\u{E000}',
+            last => char::from_u32(last as u32 + 1)?,
+        };
+        let mut successor = String::with_capacity(at + next.len_utf8());
+        successor.push_str(&prefix[..at]);
+        successor.push(next);
+        Some(successor)
+    })
+}
+
+/// Counts, in tests, the keys the scans of this thread read: from storage,
+/// and from a write transaction's own writes. A test reads it to check that
+/// a read visits the keys of its range alone.
+#[cfg(test)]
+pub(crate) mod visits {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One key read.
+    pub(crate) fn note() {
+        VISITED.with(|visited| visited.set(visited.get() + 1));
+    }
+
+    /// The keys read since the last call.
+    pub(crate) fn take() -> u64 {
+        VISITED.with(|visited| visited.replace(0))
+    }
+}
+
+/// Notes one key a scan read, for the tests' count of the keys each read
+/// visits. Nothing outside tests. Called by the backends that scan in this
+/// process, each compiled behind its own feature.
+#[cfg_attr(
+    not(any(
+        feature = "in-memory",
+        feature = "redb",
+        feature = "fjall",
+        feature = "rocksdb",
+        all(feature = "indexed-db", target_arch = "wasm32")
+    )),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn visited() {
+    #[cfg(test)]
+    visits::note();
 }
 
 /// In-memory fallback implementation of [`KeyValueDB::iter_range`].
@@ -334,8 +476,156 @@ mod tests {
     fn key_range_prefix_ctor() {
         let r = KeyRange::prefix("tx:");
         assert_eq!(r.prefix, Some("tx:".to_string()));
-        assert_eq!(r.lower, Bound::Unbounded);
-        assert_eq!(r.upper, Bound::Unbounded);
+        assert_eq!(r.lower, Bound::Included("tx:".to_string()));
+        assert_eq!(r.upper, Bound::Excluded("tx;".to_string()));
+    }
+
+    #[test]
+    fn a_prefix_range_holds_the_keys_under_the_prefix_alone() {
+        let keys = [
+            "",
+            "tx",
+            "tx9",
+            "tx:",
+            "tx:\0",
+            "tx:a",
+            "tx:\u{10FFFF}",
+            "tx;",
+            "tx;0",
+            "ty",
+            "u",
+        ];
+        for prefix in ["tx:", "tx", "t", ""] {
+            let r = KeyRange::prefix(prefix);
+            let (lower, upper) = r.scan_bounds().unwrap();
+            let bounded = KeyRange::all().with_lower(lower).with_upper(upper);
+            for key in keys {
+                assert_eq!(
+                    bounded.contains(key),
+                    key.starts_with(prefix),
+                    "{prefix:?} {key:?}"
+                );
+                assert_eq!(
+                    r.contains(key),
+                    key.starts_with(prefix),
+                    "{prefix:?} {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_successor_is_the_first_string_past_the_prefix() {
+        assert_eq!(prefix_successor("tx:").as_deref(), Some("tx;"));
+        assert_eq!(prefix_successor("a").as_deref(), Some("b"));
+        // The next character may take more bytes than the last one.
+        assert_eq!(prefix_successor("a\u{7F}").as_deref(), Some("a\u{80}"));
+        assert_eq!(prefix_successor("a\u{FFFF}").as_deref(), Some("a\u{10000}"));
+        // No character lies in the surrogate range.
+        assert_eq!(prefix_successor("a\u{D7FF}").as_deref(), Some("a\u{E000}"));
+        // A last character with no next one is dropped.
+        assert_eq!(prefix_successor("a\u{10FFFF}").as_deref(), Some("b"));
+        assert_eq!(
+            prefix_successor("ab\u{10FFFF}\u{10FFFF}").as_deref(),
+            Some("ac")
+        );
+        assert_eq!(prefix_successor("\u{10FFFF}"), None);
+        assert_eq!(prefix_successor(""), None);
+        // Every key under the prefix sorts before the successor, and so do
+        // the keys before the prefix; every other key sorts at or after it.
+        for prefix in ["a\u{7F}", "a\u{FFFF}", "a\u{D7FF}", "ab\u{10FFFF}"] {
+            let successor = prefix_successor(prefix).unwrap();
+            for tail in ["", "\0", "z", "\u{10FFFF}\u{10FFFF}"] {
+                assert!(format!("{prefix}{tail}") < successor, "{prefix:?} {tail:?}");
+            }
+            assert!(successor.as_str() > prefix);
+            assert!(!successor.starts_with(prefix));
+        }
+    }
+
+    #[test]
+    fn scan_bounds_narrow_the_bounds_to_the_prefix() {
+        let included = |k: &str| Bound::Included(k.to_string());
+        let excluded = |k: &str| Bound::Excluded(k.to_string());
+        // A prefix set alone bounds the read too.
+        assert_eq!(
+            KeyRange::all().with_prefix("b:").scan_bounds(),
+            Some((included("b:"), excluded("b;")))
+        );
+        // A cursor past the prefix's start moves the start; one before it
+        // does not.
+        assert_eq!(
+            KeyRange::prefix("b:").start_after("b:1").scan_bounds(),
+            Some((excluded("b:1"), excluded("b;")))
+        );
+        assert_eq!(
+            KeyRange::prefix("b:").start_after("a").scan_bounds(),
+            Some((included("b:"), excluded("b;")))
+        );
+        assert_eq!(
+            KeyRange::prefix("b:")
+                .reverse()
+                .start_after("b:5")
+                .scan_bounds(),
+            Some((included("b:"), excluded("b:5")))
+        );
+        assert_eq!(
+            KeyRange::prefix("b:")
+                .reverse()
+                .start_after("c")
+                .scan_bounds(),
+            Some((included("b:"), excluded("b;")))
+        );
+        // Equal keys: the excluded bound is the narrower.
+        assert_eq!(
+            KeyRange::prefix("b:")
+                .with_upper(included("b;"))
+                .scan_bounds(),
+            Some((included("b:"), excluded("b;")))
+        );
+        // No prefix: the bounds as given.
+        assert_eq!(
+            KeyRange::all().scan_bounds(),
+            Some((Bound::Unbounded, Bound::Unbounded))
+        );
+        assert_eq!(
+            KeyRange::all().start_after("k").scan_bounds(),
+            Some((excluded("k"), Bound::Unbounded))
+        );
+    }
+
+    #[test]
+    fn scan_bounds_leave_nothing_to_read_in_an_empty_range() {
+        assert_eq!(KeyRange::prefix("b:").start_after("b;").scan_bounds(), None);
+        assert_eq!(KeyRange::prefix("b:").start_after("c").scan_bounds(), None);
+        assert_eq!(
+            KeyRange::prefix("b:")
+                .reverse()
+                .start_after("b:")
+                .scan_bounds(),
+            None
+        );
+        assert_eq!(
+            KeyRange::prefix("b:")
+                .with_upper(Bound::Excluded("a".to_string()))
+                .scan_bounds(),
+            None
+        );
+        assert_eq!(
+            KeyRange::all()
+                .with_lower(Bound::Included("k".to_string()))
+                .with_upper(Bound::Excluded("k".to_string()))
+                .scan_bounds(),
+            None
+        );
+        // One key: both bounds include it.
+        assert!(
+            KeyRange::all()
+                .with_lower(Bound::Included("k".to_string()))
+                .with_upper(Bound::Included("k".to_string()))
+                .scan_bounds()
+                .is_some()
+        );
     }
 
     #[test]

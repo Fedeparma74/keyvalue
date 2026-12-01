@@ -349,6 +349,16 @@ impl KeyValueDB for RedbDB {
         Ok(result)
     }
 
+    // The trait's default reads the whole table; a prefix read is the
+    // prefix's key range, read natively.
+    fn iter_from_prefix(
+        &self,
+        table_name: &str,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        KeyValueDB::iter_range(self, table_name, crate::KeyRange::prefix(prefix))
+    }
+
     fn iter_range(
         &self,
         table_name: &str,
@@ -529,6 +539,15 @@ fn commit_error_to_io_error(e: CommitError) -> io::Error {
     }
 }
 
+/// `bound` as redb reads a range of `&str` keys.
+fn str_bound(bound: &crate::Bound) -> std::ops::Bound<&str> {
+    match bound {
+        crate::Bound::Unbounded => std::ops::Bound::Unbounded,
+        crate::Bound::Included(k) => std::ops::Bound::Included(k.as_str()),
+        crate::Bound::Excluded(k) => std::ops::Bound::Excluded(k.as_str()),
+    }
+}
+
 /// Shared helper: apply a [`KeyRange`] over an open redb [`ReadableTable`]
 /// using the backend-native range scan.
 ///
@@ -542,21 +561,11 @@ pub(super) fn redb_collect_range<T>(
 where
     T: ReadableTable<&'static str, &'static [u8]>,
 {
-    use std::ops::Bound as OB;
-
-    let lower: OB<&str> = match &range.lower {
-        crate::Bound::Unbounded => OB::Unbounded,
-        crate::Bound::Included(k) => OB::Included(k.as_str()),
-        crate::Bound::Excluded(k) => OB::Excluded(k.as_str()),
+    let Some((lower, upper)) = range.scan_bounds() else {
+        return Ok(Vec::new());
     };
-    let upper: OB<&str> = match &range.upper {
-        crate::Bound::Unbounded => OB::Unbounded,
-        crate::Bound::Included(k) => OB::Included(k.as_str()),
-        crate::Bound::Excluded(k) => OB::Excluded(k.as_str()),
-    };
-
     let iter = table
-        .range::<&str>((lower, upper))
+        .range::<&str>((str_bound(&lower), str_bound(&upper)))
         .map_err(storage_error_to_io_error)?;
 
     let limit = range.limit.unwrap_or(usize::MAX);
@@ -565,6 +574,7 @@ where
     macro_rules! process {
         ($it:expr) => {
             for item in $it {
+                crate::range::visited();
                 let (k, v) = item.map_err(storage_error_to_io_error)?;
                 let k_str = k.value().to_string();
                 if range.is_beyond_far_end(&k_str) {
@@ -597,21 +607,11 @@ pub(super) fn redb_collect_range_keys<T>(
 where
     T: ReadableTable<&'static str, &'static [u8]>,
 {
-    use std::ops::Bound as OB;
-
-    let lower: OB<&str> = match &range.lower {
-        crate::Bound::Unbounded => OB::Unbounded,
-        crate::Bound::Included(k) => OB::Included(k.as_str()),
-        crate::Bound::Excluded(k) => OB::Excluded(k.as_str()),
+    let Some((lower, upper)) = range.scan_bounds() else {
+        return Ok(Vec::new());
     };
-    let upper: OB<&str> = match &range.upper {
-        crate::Bound::Unbounded => OB::Unbounded,
-        crate::Bound::Included(k) => OB::Included(k.as_str()),
-        crate::Bound::Excluded(k) => OB::Excluded(k.as_str()),
-    };
-
     let iter = table
-        .range::<&str>((lower, upper))
+        .range::<&str>((str_bound(&lower), str_bound(&upper)))
         .map_err(storage_error_to_io_error)?;
 
     let limit = range.limit.unwrap_or(usize::MAX);
@@ -620,6 +620,7 @@ where
     macro_rules! process {
         ($it:expr) => {
             for item in $it {
+                crate::range::visited();
                 // Only the key guard is read; the value bytes are never
                 // touched.
                 let (k, _) = item.map_err(storage_error_to_io_error)?;

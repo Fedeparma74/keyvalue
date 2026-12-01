@@ -63,6 +63,16 @@ impl<'a> KVReadTransaction<'a> for ReadTransaction {
         Ok(result)
     }
 
+    // The trait's default reads the whole table; a prefix read is the
+    // prefix's key range, read natively.
+    fn iter_from_prefix(
+        &self,
+        table_name: &str,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        KVReadTransaction::iter_range(self, table_name, crate::KeyRange::prefix(prefix))
+    }
+
     fn iter_range(
         &self,
         table_name: &str,
@@ -158,6 +168,16 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
             result.push((key.value().to_string(), value.value().to_vec()));
         }
         Ok(result)
+    }
+
+    // The trait's default reads the whole table; a prefix read is the
+    // prefix's key range, read natively.
+    fn iter_from_prefix(
+        &self,
+        table_name: &str,
+        prefix: &str,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        KVReadTransaction::iter_range(self, table_name, crate::KeyRange::prefix(prefix))
     }
 
     fn iter_range(

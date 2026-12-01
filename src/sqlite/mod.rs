@@ -448,26 +448,33 @@ fn build_range_sql_cols(
     let mut where_clauses: Vec<&'static str> = Vec::new();
     let mut binds: Vec<turso::Value> = Vec::new();
 
-    match &range.lower {
-        crate::Bound::Unbounded => {}
-        crate::Bound::Included(k) => {
-            where_clauses.push("key >= ?");
-            binds.push(turso::Value::Text(k.clone()));
-        }
-        crate::Bound::Excluded(k) => {
-            where_clauses.push("key > ?");
-            binds.push(turso::Value::Text(k.clone()));
-        }
-    }
-    match &range.upper {
-        crate::Bound::Unbounded => {}
-        crate::Bound::Included(k) => {
-            where_clauses.push("key <= ?");
-            binds.push(turso::Value::Text(k.clone()));
-        }
-        crate::Bound::Excluded(k) => {
-            where_clauses.push("key < ?");
-            binds.push(turso::Value::Text(k.clone()));
+    // The key column's index is read between the range's scan bounds, the
+    // prefix's included; no key lies between bounds `scan_bounds` refuses.
+    match range.scan_bounds() {
+        None => where_clauses.push("1 = 0"),
+        Some((lower, upper)) => {
+            match lower {
+                crate::Bound::Unbounded => {}
+                crate::Bound::Included(k) => {
+                    where_clauses.push("key >= ?");
+                    binds.push(turso::Value::Text(k));
+                }
+                crate::Bound::Excluded(k) => {
+                    where_clauses.push("key > ?");
+                    binds.push(turso::Value::Text(k));
+                }
+            }
+            match upper {
+                crate::Bound::Unbounded => {}
+                crate::Bound::Included(k) => {
+                    where_clauses.push("key <= ?");
+                    binds.push(turso::Value::Text(k));
+                }
+                crate::Bound::Excluded(k) => {
+                    where_clauses.push("key < ?");
+                    binds.push(turso::Value::Text(k));
+                }
+            }
         }
     }
     if let Some(p) = &range.prefix {
