@@ -361,6 +361,7 @@ impl<'a> AsyncKVReadTransaction<'a> for WriteTransaction {
                         .await
                         .map_err(indexed_db_error_to_io_error)?
                         .into_manual_close();
+                    db.close_on_version_change();
                 }
 
                 let table_name = table_name.to_string();
@@ -443,6 +444,7 @@ impl<'a> AsyncKVReadTransaction<'a> for WriteTransaction {
                         .await
                         .map_err(indexed_db_error_to_io_error)?
                         .into_manual_close();
+                    db.close_on_version_change();
                 }
 
                 Ok::<_, std::io::Error>(CommandResponse::Get(
@@ -912,6 +914,7 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
                         .await
                         .map_err(indexed_db_error_to_io_error)?
                         .into_manual_close();
+                    db.close_on_version_change();
                 }
 
                 let deleted_tables = Rc::new(RefCell::new(HashSet::new()));
@@ -985,6 +988,7 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
                         .await
                         .map_err(indexed_db_error_to_io_error)?
                         .into_manual_close();
+                    db.close_on_version_change();
                 }
 
                 res

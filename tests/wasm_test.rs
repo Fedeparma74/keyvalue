@@ -236,6 +236,122 @@ mod tests {
         AsyncKeyValueDB::clear(&db).await.unwrap();
     }
 
+    /// `operation`, or `None` if it has not ended within five seconds. A local
+    /// IndexedDB operation ends within milliseconds: the bound only turns a
+    /// wait that would never end into a failure.
+    #[cfg(all(feature = "async", feature = "indexed-db"))]
+    async fn within<T>(operation: impl core::future::Future<Output = T>) -> Option<T> {
+        use futures::FutureExt;
+
+        futures::select! {
+            output = operation.fuse() => Some(output),
+            _ = wasmt::time::sleep(core::time::Duration::from_secs(5)).fuse() => None,
+        }
+    }
+
+    #[cfg(all(feature = "async", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_upgrade_does_not_wait_for_another_connection() {
+        use keyvalue::AsyncKeyValueDB;
+
+        let name = "test_async_indexed_db_upgrade_does_not_wait_for_another_connection_db";
+        let first = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&first, "first", "a", b"1")
+            .await
+            .unwrap();
+
+        // A table is a version of the database: creating one on a second
+        // connection asks the first one to let the database change.
+        let second = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        let created = within(AsyncKeyValueDB::insert(&second, "second", "b", b"2"))
+            .await
+            .expect("the table waited for the other connection");
+        assert_eq!(created.unwrap(), None);
+
+        // The first connection goes on, on the changed database.
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "second", "b").await.unwrap(),
+            Some(b"2".to_vec())
+        );
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "first", "a").await.unwrap(),
+            Some(b"1".to_vec())
+        );
+        AsyncKeyValueDB::clear(&second).await.unwrap();
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_transactional_indexed_db_upgrade_does_not_wait_for_another_connection() {
+        use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
+
+        let name =
+            "test_async_transactional_indexed_db_upgrade_does_not_wait_for_another_connection_db";
+        let first = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&first, "first", "a", b"1")
+            .await
+            .unwrap();
+
+        let second = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        let committed = within(async {
+            let mut write = AsyncTransactionalKVDB::begin_write(&second).await?;
+            AsyncKVWriteTransaction::insert(&mut write, "second", "b", b"2").await?;
+            AsyncKVWriteTransaction::commit(write).await
+        })
+        .await
+        .expect("the table waited for the other connection");
+        committed.unwrap();
+
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "second", "b").await.unwrap(),
+            Some(b"2".to_vec())
+        );
+        AsyncKeyValueDB::clear(&second).await.unwrap();
+    }
+
+    #[cfg(all(feature = "async", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_closed_from_elsewhere() {
+        use keyvalue::AsyncKeyValueDB;
+
+        let name = "test_async_indexed_db_closed_from_elsewhere_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&db, "table", "a", b"1")
+            .await
+            .unwrap();
+        let closer = db.closer();
+
+        // A command sent before the close runs.
+        let mut sent = Box::pin(AsyncKeyValueDB::get(&db, "table", "a"));
+        assert!(futures::poll!(&mut sent).is_pending());
+        closer.close().await;
+        assert_eq!(sent.await.unwrap(), Some(b"1".to_vec()));
+
+        // Then the task has ended: a later command fails at once.
+        assert!(
+            within(AsyncKeyValueDB::get(&db, "table", "a"))
+                .await
+                .expect("a command after the close waited")
+                .is_err()
+        );
+        // Closing again changes nothing.
+        closer.close().await;
+
+        // And the connection is closed: the database opens and changes again,
+        // though the handle is never dropped.
+        std::mem::forget(db);
+        let other = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&other, "table", "a").await.unwrap(),
+            Some(b"1".to_vec())
+        );
+        within(AsyncKeyValueDB::insert(&other, "other", "b", b"2"))
+            .await
+            .expect("the table waited for the closed connection")
+            .unwrap();
+        AsyncKeyValueDB::clear(&other).await.unwrap();
+    }
+
     #[cfg(all(
         feature = "async",
         feature = "indexed-db",

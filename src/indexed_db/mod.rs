@@ -105,11 +105,15 @@ impl IndexedDBConfig {
 /// never interleaved with data transactions.
 ///
 /// Created via [`IndexedDB::open`].  The database connection is closed
-/// automatically when the struct is dropped.
+/// automatically when the struct is dropped, or by its [`closer`](Self::closer).
+///
+/// Every connection the task opens closes as soon as another connection asks
+/// to upgrade or delete the database, so a connection is never what that
+/// request waits for. The task's next command then opens the database again.
 pub struct IndexedDB {
     name: String,
     version: Arc<AtomicU32>,
-    idb_dropper: Option<oneshot::Sender<()>>,
+    closer: IndexedDBCloser,
     command_request_sender:
         UnboundedSender<(CommandRequestClosure, oneshot::Sender<CommandResponse>)>,
 }
@@ -119,7 +123,37 @@ impl Drop for IndexedDB {
         // The task closes the database connection and ends. A command it is
         // running finishes first, as a transaction must not be dropped while
         // one of its requests is in flight.
-        self.idb_dropper.take().map(|sender| sender.send(()).ok());
+        self.closer.ask();
+    }
+}
+
+/// Closes an [`IndexedDB`]'s connection and ends the task that holds it, from
+/// wherever the handle is.
+///
+/// For the owner of a handle that is not dropped where it lives: a handle held
+/// by a Web Worker that ends without running destructors leaves its task and
+/// its connection open until the page closes.
+#[derive(Clone)]
+pub struct IndexedDBCloser {
+    /// A close asked for: with whom to tell once the task has ended, or no one.
+    close_sender: UnboundedSender<Option<oneshot::Sender<()>>>,
+}
+
+impl IndexedDBCloser {
+    /// Closes the database: the commands already sent to it run, then its
+    /// connection closes and its task ends. Resolves once the task has ended,
+    /// at once when it had already. A command sent afterwards fails.
+    pub async fn close(&self) {
+        let (ended_sender, ended) = oneshot::channel();
+        if self.close_sender.unbounded_send(Some(ended_sender)).is_ok() {
+            // The task drops the sender when it ends.
+            let _ = ended.await;
+        }
+    }
+
+    /// Asks the task to close the database, without waiting for it.
+    fn ask(&self) {
+        self.close_sender.unbounded_send(None).ok();
     }
 }
 
@@ -132,7 +166,8 @@ impl IndexedDB {
             CommandRequestClosure,
             oneshot::Sender<CommandResponse>,
         )>();
-        let (idb_dropper, mut idb_dropper_receiver) = futures::channel::oneshot::channel::<()>();
+        let (close_sender, mut close_receiver) =
+            futures::channel::mpsc::unbounded::<Option<oneshot::Sender<()>>>();
 
         let version = Arc::new(AtomicU32::new(0));
         let task_version = version.clone();
@@ -149,7 +184,10 @@ impl IndexedDB {
             };
 
             let (db_version, db) = match db_factory.open_latest_version(&db_name_clone).await {
-                Ok(db) => (db.version(), Rc::new(RwLock::new(db))),
+                Ok(db) => (
+                    db.version(),
+                    Rc::new(RwLock::new(closing_on_version_change(db))),
+                ),
                 Err(e) => {
                     init_res_sender
                         .send(Err(indexed_db_error_to_io_error(e)))
@@ -163,26 +201,26 @@ impl IndexedDB {
             loop {
                 futures::select! {
                     (command, command_response_sender) = command_receiver.select_next_some() => {
-                        // A command that finds its connection or its transaction
-                        // gone runs once more on a new connection. Its failed
-                        // transaction committed nothing and every write it makes
-                        // is absolute, so the second run ends where a single
-                        // successful run would have.
-                        let response = match command(db.clone()).await {
-                            Err(e) if is_connection_lost(&e) => {
-                                match reopen(&db, &db_name_clone, &task_version).await {
-                                    Ok(()) => command(db.clone()).await,
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            response => response,
-                        };
+                        let response = run_command(&command, &db, &db_name_clone, &task_version).await;
                         command_response_sender
                             .send(response.unwrap_or_else(CommandResponse::Error))
                             .ok();
                     }
-                    _ = idb_dropper_receiver => {
+                    _ended = close_receiver.select_next_some() => {
+                        // The commands already sent run first: their senders
+                        // handed them over, and a write handed over commits.
+                        while let Ok((command, command_response_sender)) =
+                            command_receiver.try_recv()
+                        {
+                            let response =
+                                run_command(&command, &db, &db_name_clone, &task_version).await;
+                            command_response_sender
+                                .send(response.unwrap_or_else(CommandResponse::Error))
+                                .ok();
+                        }
                         db.read().await.close();
+                        // Ending drops `_ended` and every close still asked
+                        // for, which tells whoever waits that the task ended.
                         return;
                     }
                 }
@@ -211,9 +249,15 @@ impl IndexedDB {
         Ok(Self {
             name: db_name.to_string(),
             version,
-            idb_dropper: Some(idb_dropper),
+            closer: IndexedDBCloser { close_sender },
             command_request_sender: command_sender,
         })
+    }
+
+    /// What closes this database from wherever this handle is; see
+    /// [`IndexedDBCloser`].
+    pub fn closer(&self) -> IndexedDBCloser {
+        self.closer.clone()
     }
 
     /// Opens an IndexedDB database with custom [`IndexedDBConfig`].
@@ -297,9 +341,38 @@ async fn reopen(db: &RwLock<Database>, name: &str, version: &AtomicU32) -> io::R
     let db_version = new_db.version();
     version.store(db_version, std::sync::atomic::Ordering::SeqCst);
 
-    *db_guard = new_db;
+    *db_guard = closing_on_version_change(new_db);
 
     Ok(())
+}
+
+/// Runs `command` on the task's connection.
+///
+/// A command that finds its connection or its transaction gone runs once more
+/// on a new connection. Its failed transaction committed nothing and every
+/// write it makes is absolute, so the second run ends where a single
+/// successful run would have.
+async fn run_command(
+    command: &CommandRequestClosure,
+    db: &Rc<RwLock<Database>>,
+    name: &str,
+    version: &AtomicU32,
+) -> io::Result<CommandResponse> {
+    match command(db.clone()).await {
+        Err(e) if is_connection_lost(&e) => match reopen(db, name, version).await {
+            Ok(()) => command(db.clone()).await,
+            Err(e) => Err(e),
+        },
+        response => response,
+    }
+}
+
+/// `db`, set to close as soon as another connection asks to upgrade or delete
+/// the database, so that request never waits for it: the task's next command
+/// then finds the connection gone and opens the database again.
+fn closing_on_version_change(db: Database) -> Database {
+    db.close_on_version_change();
+    db
 }
 
 #[async_trait(?Send)]
@@ -348,6 +421,7 @@ impl AsyncKeyValueDB for IndexedDB {
                         .await
                         .map_err(indexed_db_error_to_io_error)?
                         .into_manual_close();
+                    db.close_on_version_change();
                 }
 
                 let table_name = table_name.to_string();
@@ -486,6 +560,7 @@ impl AsyncKeyValueDB for IndexedDB {
                             .await
                             .map_err(indexed_db_error_to_io_error)?
                             .into_manual_close();
+                        db.close_on_version_change();
                     }
 
                     let table_name = table_name.to_string();
@@ -672,6 +747,7 @@ impl AsyncKeyValueDB for IndexedDB {
                         .await
                         .map_err(indexed_db_error_to_io_error)?
                         .into_manual_close();
+                    db.close_on_version_change();
                 }
 
                 Ok::<_, std::io::Error>(CommandResponse::DeleteTable)
@@ -898,6 +974,7 @@ impl AsyncKeyValueDB for IndexedDB {
                     .open_latest_version(&name)
                     .await
                     .map_err(indexed_db_error_to_io_error)?;
+                db.close_on_version_change();
 
                 version.store(db.version(), std::sync::atomic::Ordering::SeqCst);
 
