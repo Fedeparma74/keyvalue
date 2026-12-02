@@ -37,6 +37,10 @@ fn byte_bound(bound: &crate::Bound) -> core::ops::Bound<Vec<u8>> {
     }
 }
 
+mod group_commit;
+
+use self::group_commit::GroupCommit;
+
 #[cfg(feature = "transactional")]
 mod transactional;
 
@@ -73,6 +77,37 @@ impl From<FjallCompression> for FjallCompressionUpstream {
             FjallCompression::Lz4 => FjallCompressionUpstream::Lz4,
         }
     }
+}
+
+/// Where a commit to a [`FjallDB`] is by the time it returns: in fjall's
+/// journal buffer, in the journal file, or on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FjallDurability {
+    /// In fjall's journal buffer, in this process. It reaches the journal
+    /// file once the buffer fills, or when the journal is persisted
+    /// ([`KeyValueDB::flush`], fjall's background work, the database
+    /// closing). A crash of the process can lose it. fjall's
+    /// `manual_journal_persist`.
+    Manual,
+    /// In the journal file, in the operating system's buffers: it survives
+    /// a crash of the process, not one of the machine (power loss, kernel
+    /// crash).
+    #[default]
+    Buffer,
+    /// On disk. The commit is written to the journal file, then waits for a
+    /// sync of the journal (`fdatasync`, fjall's `PersistMode::SyncData`)
+    /// that starts after that write, and returns once the sync has
+    /// completed.
+    ///
+    /// Commits that land together share one sync: one of them leads it,
+    /// first waiting for the commits already on their way to the journal,
+    /// and the others it covers return with it. A commit that comes alone
+    /// syncs at once.
+    ///
+    /// A failed sync fails every commit it was to cover, and every commit
+    /// after it until [`FjallDB::try_recover_from_poison`] re-opens the
+    /// database.
+    SyncData,
 }
 
 /// Configuration for a [`FjallDB`] instance.
@@ -138,18 +173,10 @@ pub struct FjallConfig {
     /// Default: [`FjallCompression::Lz4`].
     pub journal_compression: FjallCompression,
 
-    /// When `true`, the journal is **not** automatically flushed to disk
-    /// after each write batch.  The caller must manage persistence
-    /// (`Database::persist`) manually for batching.  When `false` (default),
-    /// every committed write batch is flushed to at least OS page-cache
-    /// buffers.
+    /// Where a commit is by the time it returns: see [`FjallDurability`].
     ///
-    /// **Durability:** Setting this to `true` trades durability for
-    /// throughput — committed data may be lost on application crash unless
-    /// the caller explicitly persists.
-    ///
-    /// Default: **false** (auto-persist after each write batch).
-    pub manual_journal_persist: bool,
+    /// Default: [`FjallDurability::Buffer`].
+    pub durability: FjallDurability,
 
     /// Maximum number of file descriptors cached for open SST files.
     /// `None` uses the platform default (900 Linux, 400 Windows, 150 macOS).
@@ -173,7 +200,7 @@ impl Default for FjallConfig {
             max_write_buffer_size: None,
             worker_threads: None,
             journal_compression: FjallCompression::Lz4,
-            manual_journal_persist: false,
+            durability: FjallDurability::Buffer,
             max_cached_files: None,
             temporary: false,
         }
@@ -223,10 +250,10 @@ impl FjallConfig {
         self
     }
 
-    /// Enables or disables manual journal persistence.
+    /// Sets where a commit is by the time it returns.
     #[must_use]
-    pub fn manual_journal_persist(mut self, flag: bool) -> Self {
-        self.manual_journal_persist = flag;
+    pub fn durability(mut self, durability: FjallDurability) -> Self {
+        self.durability = durability;
         self
     }
 
@@ -387,6 +414,9 @@ pub struct FjallDB {
     one_worker_thread: Arc<AtomicBool>,
     /// The cap on the database's active memtables, kept after every write.
     write_buffer: WriteBuffer,
+    /// The syncs of the journal that the commits wait for, under
+    /// [`FjallDurability::SyncData`].
+    group_commit: Arc<GroupCommit>,
     /// The live transactions, reported by [`FjallDB::stats`].
     #[cfg(all(feature = "stats", feature = "transactional"))]
     transactions: stats::TransactionRegistry,
@@ -452,6 +482,7 @@ impl FjallDB {
             max_memtable_size: config.max_memtable_size,
             one_worker_thread: Arc::new(AtomicBool::new(one_worker_thread)),
             write_buffer: WriteBuffer::new(config.max_write_buffer_size),
+            group_commit: Arc::new(GroupCommit::new(config.durability)),
             #[cfg(all(feature = "stats", feature = "transactional"))]
             transactions: stats::TransactionRegistry::default(),
         })
@@ -473,7 +504,7 @@ impl FjallDB {
             .cache_size(config.cache_size)
             .max_journaling_size(config.max_journaling_size)
             .journal_compression(config.journal_compression.into())
-            .manual_journal_persist(config.manual_journal_persist);
+            .manual_journal_persist(config.durability == FjallDurability::Manual);
 
         #[allow(deprecated)]
         {
@@ -596,10 +627,11 @@ impl FjallDB {
         Self::load_deleted_tables_into(&new_db, &mut deleted_guard)?;
 
         // Step 5: install the new database, with whether it runs one worker
-        // thread.
+        // thread, and clear the failure of a sync of the old one's journal.
         self.one_worker_thread
             .store(one_worker_thread, Ordering::Release);
         *inner_guard = Some(new_db);
+        self.group_commit.reopened();
 
         Ok(())
     }
@@ -656,6 +688,7 @@ impl KeyValueDB for FjallDB {
             .contains(table);
 
         if !was_deleted {
+            let under_way = self.group_commit.begin();
             let mut write_tx = inner.write_tx();
             let ks = inner
                 .keyspace(table, || self.ks_options())
@@ -667,7 +700,9 @@ impl KeyValueDB for FjallDB {
                 .map(|v| v.to_vec());
             write_tx.insert(&ks, key_bytes, value);
             write_tx.commit().map_err(io::Error::other)?;
+            let landed = under_way.landed();
             self.write_buffer.keep(&inner.handle());
+            landed.on_disk(&inner)?;
             return Ok(old);
         }
 
@@ -684,6 +719,7 @@ impl KeyValueDB for FjallDB {
             return self.insert(table, key, value);
         }
 
+        let under_way = self.group_commit.begin();
         let mut write_tx = inner.write_tx();
         let meta_ks = inner
             .keyspace(META_DELETED_KEYSPACE, KeyspaceCreateOptions::default)
@@ -700,9 +736,13 @@ impl KeyValueDB for FjallDB {
             .map(|v| v.to_vec());
         write_tx.insert(&ks, key_bytes, value);
         write_tx.commit().map_err(io::Error::other)?;
+        let landed = under_way.landed();
         self.write_buffer.keep(&inner.handle());
 
         deleted_guard.remove(table);
+        // Released before the wait: a commit under way may need it to land.
+        drop(deleted_guard);
+        landed.on_disk(&inner)?;
         Ok(old)
     }
     fn get(&self, table: &str, key: &str) -> Result<Option<Vec<u8>>, io::Error> {
@@ -751,6 +791,7 @@ impl KeyValueDB for FjallDB {
             return Ok(None);
         }
 
+        let under_way = self.group_commit.begin();
         let mut write_tx = inner.write_tx();
 
         let ks = inner
@@ -764,7 +805,9 @@ impl KeyValueDB for FjallDB {
             .map(|v| v.to_vec());
         write_tx.remove(&ks, key_bytes);
         write_tx.commit().map_err(io::Error::other)?;
+        let landed = under_way.landed();
         self.write_buffer.keep(&inner.handle());
+        landed.on_disk(&inner)?;
 
         Ok(old)
     }
@@ -1013,6 +1056,7 @@ impl KeyValueDB for FjallDB {
             return Ok(());
         }
 
+        let under_way = self.group_commit.begin();
         let mut write_tx = inner.write_tx();
         let ks = inner
             .keyspace(table, || self.ks_options())
@@ -1027,10 +1071,13 @@ impl KeyValueDB for FjallDB {
             .map_err(io::Error::other)?;
         write_tx.insert(&meta_ks, table.as_bytes(), []);
         write_tx.commit().map_err(io::Error::other)?;
+        let landed = under_way.landed();
         self.write_buffer.keep(&inner.handle());
 
         deleted_guard.insert(table.to_string());
-        Ok(())
+        // Released before the wait: a commit under way may need it to land.
+        drop(deleted_guard);
+        landed.on_disk(&inner)
     }
 
     fn clear(&self) -> Result<(), io::Error> {
@@ -1054,6 +1101,7 @@ impl KeyValueDB for FjallDB {
         let meta_ks = inner
             .keyspace(META_DELETED_KEYSPACE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
+        let under_way = self.group_commit.begin();
         let mut write_tx = inner.write_tx();
 
         for table_name in &current_tables {
@@ -1068,12 +1116,15 @@ impl KeyValueDB for FjallDB {
         }
 
         write_tx.commit().map_err(io::Error::other)?;
+        let landed = under_way.landed();
         self.write_buffer.keep(&inner.handle());
 
         for table_name in current_tables {
             deleted_guard.insert(table_name);
         }
-        Ok(())
+        // Released before the wait: a commit under way may need it to land.
+        drop(deleted_guard);
+        landed.on_disk(&inner)
     }
 
     /// Seals every keyspace's active memtable, waits until fjall has written
@@ -1086,6 +1137,10 @@ impl KeyValueDB for FjallDB {
     /// memtable counts every 10 ms, as fjall's own `rotate_memtable_and_wait`
     /// does. A flush that fails poisons the database and never completes, so
     /// the wait returns an error once the database is poisoned.
+    ///
+    /// The seal and the sync of the journal run in turn with the syncs the
+    /// commits wait for under [`FjallDurability::SyncData`], and their
+    /// failure fails those commits as a failure of one of those syncs would.
     fn flush(&self) -> Result<(), io::Error> {
         let inner = self.inner()?;
         let mut keyspaces = Vec::new();
@@ -1108,10 +1163,12 @@ impl KeyValueDB for FjallDB {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        inner.inner().seal_journal().map_err(io::Error::other)?;
-        inner
-            .persist(fjall::PersistMode::SyncAll)
-            .map_err(io::Error::other)
+        self.group_commit.sync_journal(|| {
+            inner.inner().seal_journal().map_err(io::Error::other)?;
+            inner
+                .persist(fjall::PersistMode::SyncAll)
+                .map_err(io::Error::other)
+        })
     }
 
     /// Runs a major compaction on every keyspace, which merges its tables
@@ -1401,6 +1458,7 @@ mod compact_tests {
             path: Arc::new(path.to_path_buf()),
             max_memtable_size: config.max_memtable_size,
             write_buffer: WriteBuffer::new(config.max_write_buffer_size),
+            group_commit: Arc::new(GroupCommit::new(config.durability)),
             config: Arc::new(config),
             deleted_tables: Arc::new(RwLock::new(HashSet::new())),
             one_worker_thread: Arc::new(AtomicBool::new(false)),
@@ -1677,5 +1735,383 @@ mod write_buffer_tests {
         }
         let row_bytes = ("key-000000".len() + ROW.len()) as u64;
         assert!(active_memtable_bytes(&db) >= 2_000 * row_bytes);
+    }
+}
+
+#[cfg(all(test, feature = "transactional"))]
+mod durability_tests {
+    use std::io::Read;
+    use std::sync::{Barrier, mpsc};
+    use std::time::{Duration, Instant};
+
+    use crate::{KVWriteTransaction, TransactionalKVDB, WriteOp};
+
+    use super::*;
+
+    const TABLE: &str = "payments";
+    /// How long a test waits for what a correct implementation does at once.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    fn open(dir: &Path, durability: FjallDurability) -> FjallDB {
+        FjallDB::open_with_config(dir, FjallConfig::default().durability(durability)).expect("open")
+    }
+
+    /// Waits until `done`, and fails with `what` once [`PATIENCE`] has
+    /// passed.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Commits `key` to [`TABLE`]: through `insert` for an even `i`, through
+    /// a write transaction for an odd one.
+    fn commit(db: &FjallDB, i: usize, key: &str) -> io::Result<()> {
+        if i.is_multiple_of(2) {
+            return KeyValueDB::insert(db, TABLE, key, b"value").map(drop);
+        }
+        let mut tx = TransactionalKVDB::begin_write(db)?;
+        tx.insert(TABLE, key, b"value")?;
+        tx.commit()
+    }
+
+    /// Commits once in every way there is, a table soft-deleted and written
+    /// again among them, and calls `after` after each with its name.
+    fn commit_every_way(db: &FjallDB, mut after: impl FnMut(&str)) {
+        KeyValueDB::insert(db, TABLE, "a", b"1").expect("insert");
+        after("insert");
+        KeyValueDB::remove(db, TABLE, "a").expect("remove");
+        after("remove");
+        KeyValueDB::insert(db, TABLE, "b", b"2").expect("insert");
+        after("second insert");
+        KeyValueDB::delete_table(db, TABLE).expect("delete_table");
+        after("delete_table");
+        KeyValueDB::insert(db, TABLE, "c", b"3").expect("insert into a deleted table");
+        after("insert into a deleted table");
+        KeyValueDB::clear(db).expect("clear");
+        after("clear");
+        let mut tx = TransactionalKVDB::begin_write(db).expect("begin_write");
+        tx.insert(TABLE, "d", b"4").expect("insert");
+        tx.commit().expect("commit");
+        after("commit");
+        let tx = TransactionalKVDB::begin_write(db).expect("begin_write");
+        tx.batch_commit(vec![WriteOp::Remove {
+            table_name: TABLE.to_string(),
+            key: "d".to_string(),
+        }])
+        .expect("batch_commit");
+        after("batch_commit");
+    }
+
+    /// Whether the first MiB of a journal file of the database at `path`
+    /// holds `bytes`.
+    fn journal_holds(path: &Path, bytes: &[u8]) -> bool {
+        std::fs::read_dir(path)
+            .expect("read_dir")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|file| file.extension().is_some_and(|ext| ext == "jnl"))
+            .any(|journal| {
+                let mut head = Vec::new();
+                std::fs::File::open(&journal)
+                    .expect("open the journal")
+                    .take(1024 * 1024)
+                    .read_to_end(&mut head)
+                    .expect("read the journal");
+                head.windows(bytes.len()).any(|window| window == bytes)
+            })
+    }
+
+    /// Each commit to a database configured `SyncData` returns once a sync
+    /// that covers it has completed. Each comes alone here, so each leads a
+    /// sync of its own, which covers it and every commit before it.
+    #[test]
+    fn a_synced_commit_returns_once_a_sync_covers_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), FjallDurability::SyncData);
+        let mut commits = 0;
+        commit_every_way(&db, |way| {
+            commits += 1;
+            let position = commits;
+            assert_eq!(
+                db.group_commit.landed_count(),
+                position,
+                "commits landed after the {way}"
+            );
+            assert_eq!(
+                db.group_commit.probe.syncs(),
+                (1..=position).collect::<Vec<_>>(),
+                "syncs after the {way}"
+            );
+            assert_eq!(
+                db.group_commit.probe.returns().last(),
+                Some(&(position, position)),
+                "the return of the {way}"
+            );
+        });
+        assert_eq!(commits, 8);
+    }
+
+    /// A synced commit does not return while the sync that is to cover it is
+    /// held back, and returns once that sync has completed.
+    #[test]
+    fn a_synced_commit_waits_for_the_sync_that_covers_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), FjallDurability::SyncData);
+        let (started, sync_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        db.group_commit.probe.set_before_sync(move |covers| {
+            started.send(covers).expect("the test waits for the sync");
+            released.recv().expect("the test releases the sync");
+            Ok(())
+        });
+        std::thread::scope(|scope| {
+            let committing = scope.spawn(|| KeyValueDB::insert(&db, TABLE, "a", b"1"));
+            let covers = sync_started
+                .recv_timeout(PATIENCE)
+                .expect("no sync started for the commit");
+            assert_eq!(covers, 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !committing.is_finished(),
+                "the commit returned while its sync was held back"
+            );
+            release.send(()).expect("the sync waits");
+            committing
+                .join()
+                .expect("the commit's thread")
+                .expect("insert");
+        });
+        assert_eq!(db.group_commit.probe.syncs(), vec![1]);
+    }
+
+    /// Commits that land while a sync is under way share the next one: the
+    /// first commit's sync is held back while fifteen more land behind it,
+    /// through `insert` and through write transactions, and one sync then
+    /// covers all fifteen.
+    #[test]
+    fn commits_that_land_together_share_one_sync() {
+        const COMMITS: usize = 16;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), FjallDurability::SyncData);
+        let (started, sync_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let mut first = true;
+        db.group_commit.probe.set_before_sync(move |covers| {
+            started.send(covers).ok();
+            if std::mem::take(&mut first) {
+                released.recv().expect("the test releases the first sync");
+            }
+            Ok(())
+        });
+        std::thread::scope(|scope| {
+            let db = &db;
+            let first_commit = scope.spawn(move || commit(db, 0, "key-00"));
+            let covers = sync_started
+                .recv_timeout(PATIENCE)
+                .expect("no sync started for the first commit");
+            assert_eq!(covers, 1);
+            let others: Vec<_> = (1..COMMITS)
+                .map(|i| scope.spawn(move || commit(db, i, &format!("key-{i:02}"))))
+                .collect();
+            wait_until(
+                "the other commits did not land behind the held sync",
+                || db.group_commit.landed_count() == COMMITS as u64,
+            );
+            release.send(()).expect("the first sync waits");
+            first_commit
+                .join()
+                .expect("the first commit's thread")
+                .expect("the first commit");
+            for other in others {
+                other
+                    .join()
+                    .expect("a commit's thread")
+                    .expect("a commit behind the held sync");
+            }
+        });
+        assert_eq!(
+            db.group_commit.probe.syncs(),
+            vec![1, COMMITS as u64],
+            "{COMMITS} commits"
+        );
+        let mut returns = db.group_commit.probe.returns();
+        returns.sort_unstable();
+        assert_eq!(
+            returns
+                .iter()
+                .map(|(position, _)| *position)
+                .collect::<Vec<_>>(),
+            (1..=COMMITS as u64).collect::<Vec<_>>()
+        );
+        for (position, synced) in returns {
+            assert!(
+                synced >= position,
+                "commit {position} returned with the syncs covering up to {synced}"
+            );
+        }
+        assert_eq!(KeyValueDB::keys(&db, TABLE).expect("keys").len(), COMMITS);
+    }
+
+    /// Commits from many threads at once each return covered by a sync, no
+    /// more syncs run than there are commits, and every row is there.
+    #[test]
+    fn commits_from_many_threads_each_return_covered() {
+        const THREADS: usize = 8;
+        const EACH: usize = 25;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), FjallDurability::SyncData);
+        let start = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (db, start) = (&db, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..EACH {
+                        commit(db, i, &format!("key-{thread}-{i:02}")).expect("commit");
+                    }
+                });
+            }
+        });
+        let commits = (THREADS * EACH) as u64;
+        let mut returns = db.group_commit.probe.returns();
+        returns.sort_unstable();
+        assert_eq!(
+            returns
+                .iter()
+                .map(|(position, _)| *position)
+                .collect::<Vec<_>>(),
+            (1..=commits).collect::<Vec<_>>()
+        );
+        for (position, synced) in returns {
+            assert!(
+                synced >= position,
+                "commit {position} returned with the syncs covering up to {synced}"
+            );
+        }
+        let syncs = db.group_commit.probe.syncs();
+        assert!(syncs.windows(2).all(|pair| pair[0] < pair[1]), "{syncs:?}");
+        assert!(syncs.len() as u64 <= commits, "{syncs:?}");
+        assert_eq!(syncs.last(), Some(&commits));
+        assert_eq!(
+            KeyValueDB::keys(&db, TABLE).expect("keys").len(),
+            THREADS * EACH
+        );
+    }
+
+    /// Commits to a database configured `Buffer` or `Manual` start no sync
+    /// and wait for none.
+    #[test]
+    fn unsynced_commits_take_no_sync() {
+        for durability in [FjallDurability::Buffer, FjallDurability::Manual] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = open(dir.path(), durability);
+            db.group_commit
+                .probe
+                .set_before_sync(move |_| panic!("a sync started for a {durability:?} commit"));
+            commit_every_way(&db, |_| {});
+            assert_eq!(db.group_commit.landed_count(), 0, "{durability:?}");
+            assert!(db.group_commit.probe.syncs().is_empty(), "{durability:?}");
+            assert!(db.group_commit.probe.returns().is_empty(), "{durability:?}");
+        }
+    }
+
+    /// A `Manual` commit leaves its journal entry in fjall's buffer; a
+    /// `Buffer` or `SyncData` one has it in the journal file by the time it
+    /// returns.
+    #[test]
+    fn a_commit_is_in_the_journal_file_when_it_returns_unless_manual() {
+        const VALUE: &[u8] = b"a value to find in the journal file";
+        for (durability, in_the_file) in [
+            (FjallDurability::Manual, false),
+            (FjallDurability::Buffer, true),
+            (FjallDurability::SyncData, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = open(dir.path(), durability);
+            KeyValueDB::insert(&db, TABLE, "key", VALUE).expect("insert");
+            assert_eq!(
+                journal_holds(dir.path(), VALUE),
+                in_the_file,
+                "{durability:?}"
+            );
+        }
+    }
+
+    /// A failed sync fails the commit it was to cover, and every commit after
+    /// it, until the database is re-opened.
+    #[test]
+    fn a_failed_sync_fails_its_commit_and_those_after_until_the_database_is_reopened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), FjallDurability::SyncData);
+        db.group_commit
+            .probe
+            .set_before_sync(|_| Err(io::Error::other("injected sync failure")));
+        let error = KeyValueDB::insert(&db, TABLE, "a", b"1")
+            .expect_err("the commit returned though its sync failed");
+        assert!(
+            error.to_string().contains("injected sync failure"),
+            "{error}"
+        );
+        db.group_commit.probe.clear_before_sync();
+        let error = commit(&db, 1, "b").expect_err("a commit after the failed sync returned");
+        assert!(
+            error.to_string().contains("injected sync failure"),
+            "{error}"
+        );
+        assert!(db.group_commit.probe.syncs().is_empty());
+
+        db.try_recover_from_poison().expect("re-open");
+        commit(&db, 0, "c").expect("a commit once the database is re-opened");
+        commit(&db, 1, "d").expect("a commit once the database is re-opened");
+        assert_eq!(db.group_commit.probe.syncs(), vec![3, 4]);
+    }
+
+    /// The commits waiting behind a sync that fails fail with it, though it
+    /// was not to cover them: no sync after a failed one is started.
+    #[test]
+    fn the_commits_waiting_behind_a_failed_sync_fail_with_it() {
+        const COMMITS: usize = 8;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), FjallDurability::SyncData);
+        let (started, sync_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let mut first = true;
+        db.group_commit.probe.set_before_sync(move |covers| {
+            if !std::mem::take(&mut first) {
+                return Err(io::Error::other("a sync started after a failed one"));
+            }
+            started.send(covers).expect("the test waits for the sync");
+            released.recv().expect("the test releases the sync");
+            Err(io::Error::other("injected sync failure"))
+        });
+        std::thread::scope(|scope| {
+            let db = &db;
+            let first_commit = scope.spawn(move || commit(db, 0, "key-00"));
+            sync_started
+                .recv_timeout(PATIENCE)
+                .expect("no sync started for the first commit");
+            let others: Vec<_> = (1..COMMITS)
+                .map(|i| scope.spawn(move || commit(db, i, &format!("key-{i:02}"))))
+                .collect();
+            wait_until(
+                "the other commits did not land behind the held sync",
+                || db.group_commit.landed_count() == COMMITS as u64,
+            );
+            release.send(()).expect("the sync waits");
+            for committing in std::iter::once(first_commit).chain(others) {
+                let error = committing
+                    .join()
+                    .expect("a commit's thread")
+                    .expect_err("a commit returned though the sync failed");
+                assert!(
+                    error.to_string().contains("injected sync failure"),
+                    "{error}"
+                );
+            }
+        });
+        assert!(db.group_commit.probe.syncs().is_empty());
+        assert!(db.group_commit.probe.returns().is_empty());
     }
 }

@@ -6,7 +6,7 @@ use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase, Snapshot};
 
 use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
 
-use super::{FjallDB, META_DELETED_KEYSPACE, WriteBuffer, byte_bound};
+use super::{FjallDB, GroupCommit, META_DELETED_KEYSPACE, WriteBuffer, byte_bound};
 
 fn lock_poisoned() -> io::Error {
     io::Error::other("RwLock poisoned")
@@ -49,6 +49,8 @@ pub struct WriteTransaction {
     max_memtable_size: u64,
     /// The database's cap on its active memtables, kept once this commits.
     write_buffer: WriteBuffer,
+    /// The syncs of the database's journal this commit waits for.
+    group_commit: Arc<GroupCommit>,
     /// Keeps this transaction counted in [`FjallDB::stats`] while it lives.
     /// Declared last, so it is dropped after the snapshot.
     #[cfg(feature = "stats")]
@@ -697,6 +699,7 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
             .keyspace(META_DELETED_KEYSPACE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
 
+        let under_way = self.group_commit.begin();
         let mut tx = self.db.write_tx();
 
         // Collect state changes to apply after successful commit
@@ -764,6 +767,7 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         }
 
         tx.commit().map_err(io::Error::other)?;
+        let landed = under_way.landed();
         self.write_buffer.keep(&self.db);
 
         // Apply in-memory state changes AFTER successful commit
@@ -780,7 +784,7 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
             }
         }
 
-        Ok(())
+        landed.on_disk(&self.db)
     }
 
     fn abort(self) -> Result<(), io::Error> {
@@ -890,6 +894,7 @@ impl FjallDB {
             global_deleted_tables: self.deleted_tables.clone(),
             max_memtable_size: self.max_memtable_size,
             write_buffer: self.write_buffer.clone(),
+            group_commit: Arc::clone(&self.group_commit),
             #[cfg(feature = "stats")]
             _ticket: ticket,
         })
