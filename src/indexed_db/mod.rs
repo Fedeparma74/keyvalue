@@ -87,8 +87,8 @@ type CommandSender = UnboundedSender<(CommandRequestClosure, oneshot::Sender<Com
 type IdbBounds = (std::ops::Bound<String>, std::ops::Bound<String>);
 
 /// The bounds IndexedDB reads `range` between (see
-/// [`crate::KeyRange::scan_bounds`]); `None` when the range holds no key, so
-/// that nothing is read.
+/// [`crate::KeyRange::scan_bounds`]); `None` when the range holds no key, or
+/// takes none (a limit of 0), so that nothing is read.
 ///
 /// IndexedDB orders string keys by their UTF-16 code units, this crate by
 /// their UTF-8 bytes. The two orders agree on any two strings one of which
@@ -103,6 +103,10 @@ fn idb_bounds(range: &crate::KeyRange) -> Option<IdbBounds> {
             crate::Bound::Excluded(key) if orders_alike(&key) => std::ops::Bound::Excluded(key),
             _ => std::ops::Bound::Unbounded,
         }
+    }
+    // IndexedDB reads a count of 0 as no limit at all.
+    if range.limit == Some(0) {
+        return None;
     }
     let (lower, upper) = range.scan_bounds()?;
     Some((idb_bound(lower), idb_bound(upper)))
@@ -1421,7 +1425,7 @@ mod bounded_read_tests {
     /// a walk reads the page alone, the database's own read and a read
     /// transaction's. Where a key IndexedDB answers orders apart from this
     /// crate's order, the read is made again in whole, and answers this
-    /// crate's first keys.
+    /// crate's first keys. A limit of none reads nothing.
     #[wasm_bindgen_test]
     async fn a_limited_read_asks_indexed_db_for_its_limit_alone() {
         const WALKED: &str = "walked";
@@ -1488,6 +1492,25 @@ mod bounded_read_tests {
             AsyncKeyValueDB::keys_range(&db, WALKED, KeyRange::prefix("e").with_limit(1))
                 .await
                 .unwrap()
+        );
+        // IndexedDB reads a count of 0 as no limit at all.
+        assert_visits!(
+            "keys_range, a limit of none",
+            0,
+            [],
+            AsyncKeyValueDB::keys_range(&db, WALKED, KeyRange::all().with_limit(0))
+                .await
+                .unwrap()
+        );
+        assert_visits!(
+            "iter_range, a limit of none",
+            0,
+            [],
+            rows(
+                AsyncKeyValueDB::iter_range(&db, WALKED, KeyRange::all().with_limit(0))
+                    .await
+                    .unwrap()
+            )
         );
     }
 }

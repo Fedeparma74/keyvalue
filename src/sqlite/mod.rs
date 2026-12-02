@@ -405,28 +405,13 @@ pub(crate) fn validate_table_name(table: &str) -> Result<(), io::Error> {
     Ok(())
 }
 
-/// Escapes `%`, `_` and `\` in a LIKE pattern so the literal string is matched.
-/// Escapes special characters for `LIKE` pattern matching.
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Build the SQL statement + positional bind values for a [`crate::KeyRange`]
 /// on a SQLite key-value table.
 ///
-/// Bound keys and prefix are always passed as bind parameters to avoid SQL
-/// injection; only the (already validated) table name and `ASC/DESC` are
-/// interpolated.
+/// A prefix is read between its bounds (see [`crate::KeyRange::scan_bounds`]),
+/// which compare keys byte for byte: no pattern is matched beside them. Bound
+/// keys are always passed as bind parameters to avoid SQL injection; only the
+/// (already validated) table name and `ASC/DESC` are interpolated.
 pub(crate) fn build_range_sql(table: &str, range: &crate::KeyRange) -> (String, Vec<turso::Value>) {
     build_range_sql_cols(table, range, "key, value")
 }
@@ -476,10 +461,6 @@ fn build_range_sql_cols(
                 }
             }
         }
-    }
-    if let Some(p) = &range.prefix {
-        where_clauses.push("key LIKE ? ESCAPE '\\'");
-        binds.push(turso::Value::Text(format!("{}%", escape_like(p))));
     }
 
     let where_clause = if where_clauses.is_empty() {
@@ -929,5 +910,23 @@ impl AsyncKeyValueDB for SqliteDB {
     /// which turso runs in place only as an experimental feature.
     async fn compact(&self) -> Result<(), io::Error> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod range_sql_tests {
+    use super::build_range_sql;
+    use crate::KeyRange;
+
+    /// A prefix's range is read between the prefix's bounds alone: they hold
+    /// every key that starts with the prefix and no other, compared byte for
+    /// byte, so no pattern is matched beside them.
+    #[test]
+    fn a_prefix_read_is_its_bounds_alone() {
+        for range in [KeyRange::prefix("q:"), KeyRange::all().with_prefix("q:")] {
+            let (sql, binds) = build_range_sql("t", &range);
+            assert!(!sql.contains("LIKE"), "{sql}");
+            assert_eq!(binds.len(), 2, "{sql}");
+        }
     }
 }
