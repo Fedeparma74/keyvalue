@@ -116,10 +116,15 @@ pub struct FjallConfig {
     /// Must be ≥ 64 MiB.  Default: **512 MiB**.
     pub max_journaling_size: u64,
 
-    /// Global cap on all active (unsealed) memtables across every keyspace.
-    /// `None` disables the limit.
+    /// Global cap on all active (unsealed) memtables across every keyspace,
+    /// by fjall's count of their keys and values. After a write that takes
+    /// them past it, the largest are sealed until the rest are within it, and
+    /// fjall writes the sealed ones out. fjall itself stores a setting of
+    /// this name and never reads it: without this cap a keyspace's memtable
+    /// is sealed only once it alone reaches the `max_memtable_size` the
+    /// keyspace was created with. `None` disables the limit.
     ///
-    /// Default: **None** (disabled).
+    /// Must be ≥ 1 MiB if set.  Default: **None** (disabled).
     pub max_write_buffer_size: Option<u64>,
 
     /// Number of background worker threads for flushes and compaction.
@@ -252,6 +257,119 @@ fn runs_one_worker_thread(configured: Option<usize>, cpus: Option<NonZeroUsize>)
     }
 }
 
+/// The cap [`FjallConfig::max_write_buffer_size`] puts on the active
+/// memtables of one database.
+#[derive(Clone)]
+struct WriteBuffer {
+    cap: Option<u64>,
+    /// Set from the write that starts a seal for the cap until the seal ends,
+    /// so that writes committed meanwhile leave it to that one and no
+    /// memtable is sealed twice.
+    sealing: Arc<AtomicBool>,
+}
+
+/// Clears [`WriteBuffer::sealing`] when dropped.
+struct Sealing(Arc<AtomicBool>);
+
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl WriteBuffer {
+    fn new(cap: Option<u64>) -> Self {
+        Self {
+            cap,
+            sealing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Called after every committed write. Once the active memtables of `db`
+    /// hold more than the cap, seals them from the largest down until the
+    /// rest hold no more than it; fjall writes each sealed one out on its
+    /// workers.
+    ///
+    /// The seal runs on a thread of its own: sealing a memtable also lets go
+    /// of the memtables written out before it, and freeing them takes time in
+    /// proportion to their size, which the write that crossed the cap does
+    /// not wait for. A seal that fails leaves its memtable to fjall's own
+    /// rotation: a journal that cannot be written poisons the database, which
+    /// its next write reports.
+    fn keep(&self, db: &Arc<SingleWriterTxDatabase>) {
+        let Some(cap) = self.cap else {
+            return;
+        };
+        // fjall's count of what its memtables hold, the sealed ones on their
+        // way out included: at or under the cap, the active ones are too.
+        if db.write_buffer_size() <= cap
+            || active_bytes(&active_memtables(db)) <= cap
+            || self.sealing.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let sealing = Sealing(Arc::clone(&self.sealing));
+        // The handle goes with the seal, as with a transaction or a
+        // compaction, so that recovery does not re-open the database under it.
+        let db = Arc::clone(db);
+        let spawned = std::thread::Builder::new()
+            .name("keyvalue-fjall-seal".to_string())
+            .spawn(move || {
+                let _sealing = sealing;
+                seal_largest(&db, cap);
+            });
+        // A thread that cannot be started drops its closure, and the flag
+        // with it: the next write tries again.
+        drop(spawned);
+    }
+
+    /// Waits for the seal under way, if any, to end.
+    #[cfg(test)]
+    fn wait_for_seal(&self) {
+        while self.sealing.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// The active memtables of `db` that hold anything, each with what fjall
+/// counts in it.
+fn active_memtables(db: &SingleWriterTxDatabase) -> Vec<(u64, fjall::Keyspace)> {
+    // Copied out, and the map's guard dropped, before any keyspace is read or
+    // sealed: a seal reads the map again, and a second read queued behind a
+    // writer of it would never be granted.
+    let keyspaces: Vec<fjall::Keyspace> = match db.inner().supervisor.keyspaces.read() {
+        Ok(keyspaces) => keyspaces.values().cloned().collect(),
+        Err(_) => return Vec::new(),
+    };
+    keyspaces
+        .into_iter()
+        .map(|keyspace| (keyspace.tree.active_memtable().size(), keyspace))
+        .filter(|(bytes, _)| *bytes > 0)
+        .collect()
+}
+
+fn active_bytes(active: &[(u64, fjall::Keyspace)]) -> u64 {
+    active.iter().map(|(bytes, _)| bytes).sum()
+}
+
+/// Seals the active memtables of `db` from the largest down while all of them
+/// together hold more than `cap`.
+fn seal_largest(db: &SingleWriterTxDatabase, cap: u64) {
+    let mut active = active_memtables(db);
+    let mut total = active_bytes(&active);
+    active.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    for (bytes, keyspace) in active {
+        if total <= cap {
+            break;
+        }
+        if keyspace.rotate_memtable().is_err() {
+            return;
+        }
+        total -= bytes;
+    }
+}
+
 /// Key-value database backed by [fjall](https://docs.rs/fjall).
 ///
 /// Each table maps to a fjall *keyspace*. Deletion is soft: all entries are
@@ -267,6 +385,8 @@ pub struct FjallDB {
     /// Whether fjall runs the open database on one worker thread, taken
     /// when the database is opened and again when it is re-opened.
     one_worker_thread: Arc<AtomicBool>,
+    /// The cap on the database's active memtables, kept after every write.
+    write_buffer: WriteBuffer,
     /// The live transactions, reported by [`FjallDB::stats`].
     #[cfg(all(feature = "stats", feature = "transactional"))]
     transactions: stats::TransactionRegistry,
@@ -331,6 +451,7 @@ impl FjallDB {
             deleted_tables: deleted,
             max_memtable_size: config.max_memtable_size,
             one_worker_thread: Arc::new(AtomicBool::new(one_worker_thread)),
+            write_buffer: WriteBuffer::new(config.max_write_buffer_size),
             #[cfg(all(feature = "stats", feature = "transactional"))]
             transactions: stats::TransactionRegistry::default(),
         })
@@ -546,6 +667,7 @@ impl KeyValueDB for FjallDB {
                 .map(|v| v.to_vec());
             write_tx.insert(&ks, key_bytes, value);
             write_tx.commit().map_err(io::Error::other)?;
+            self.write_buffer.keep(&inner.handle());
             return Ok(old);
         }
 
@@ -578,6 +700,7 @@ impl KeyValueDB for FjallDB {
             .map(|v| v.to_vec());
         write_tx.insert(&ks, key_bytes, value);
         write_tx.commit().map_err(io::Error::other)?;
+        self.write_buffer.keep(&inner.handle());
 
         deleted_guard.remove(table);
         Ok(old)
@@ -641,6 +764,7 @@ impl KeyValueDB for FjallDB {
             .map(|v| v.to_vec());
         write_tx.remove(&ks, key_bytes);
         write_tx.commit().map_err(io::Error::other)?;
+        self.write_buffer.keep(&inner.handle());
 
         Ok(old)
     }
@@ -903,6 +1027,7 @@ impl KeyValueDB for FjallDB {
             .map_err(io::Error::other)?;
         write_tx.insert(&meta_ks, table.as_bytes(), []);
         write_tx.commit().map_err(io::Error::other)?;
+        self.write_buffer.keep(&inner.handle());
 
         deleted_guard.insert(table.to_string());
         Ok(())
@@ -943,6 +1068,7 @@ impl KeyValueDB for FjallDB {
         }
 
         write_tx.commit().map_err(io::Error::other)?;
+        self.write_buffer.keep(&inner.handle());
 
         for table_name in current_tables {
             deleted_guard.insert(table_name);
@@ -1274,6 +1400,7 @@ mod compact_tests {
             inner: Arc::new(RwLock::new(Some(Arc::new(database)))),
             path: Arc::new(path.to_path_buf()),
             max_memtable_size: config.max_memtable_size,
+            write_buffer: WriteBuffer::new(config.max_write_buffer_size),
             config: Arc::new(config),
             deleted_tables: Arc::new(RwLock::new(HashSet::new())),
             one_worker_thread: Arc::new(AtomicBool::new(false)),
@@ -1335,5 +1462,220 @@ mod compact_tests {
         db.try_recover_from_poison()
             .expect("recovery once the compaction has returned");
         assert_eq!(KeyValueDB::keys(&db, TABLE).expect("keys").len(), ROWS - 1);
+    }
+}
+
+#[cfg(test)]
+mod write_buffer_tests {
+    use super::*;
+
+    const TABLES: [&str; 5] = ["payments", "by_id", "by_hash", "preimages", "secrets"];
+    /// Far above what the tests write, so no keyspace's own size seals a
+    /// memtable.
+    const KEYSPACE_MEMTABLE: u64 = 64 * 1024 * 1024;
+    /// The smallest write buffer fjall's builder takes.
+    const CAP: u64 = 1024 * 1024;
+    const ROW: [u8; 100] = [7u8; 100];
+
+    fn open_capped(dir: &Path) -> FjallDB {
+        FjallDB::open_with_config(
+            dir,
+            FjallConfig::default()
+                .max_memtable_size(KEYSPACE_MEMTABLE)
+                .max_write_buffer_size(Some(CAP))
+                .worker_threads(2),
+        )
+        .expect("open")
+    }
+
+    /// Bytes fjall counts in the active memtables of every keyspace of `db`.
+    fn active_memtable_bytes(db: &FjallDB) -> u64 {
+        let inner = db.inner().expect("inner");
+        let keyspaces: Vec<fjall::Keyspace> = inner
+            .inner()
+            .supervisor
+            .keyspaces
+            .read()
+            .expect("keyspaces")
+            .values()
+            .cloned()
+            .collect();
+        keyspaces
+            .iter()
+            .map(|keyspace| keyspace.tree.active_memtable().size())
+            .sum()
+    }
+
+    /// What fjall counts for a row of [`ROW`] under a key of `key_len`
+    /// bytes, as `lsm_tree`'s memtable counts an entry.
+    fn counted(key_len: usize) -> u64 {
+        (key_len + ROW.len() + 64) as u64
+    }
+
+    /// Writes one row at a time, then removes them: after every write the
+    /// active memtables of the database hold no more than the write buffer
+    /// and that write.
+    #[test]
+    fn single_writes_keep_the_active_memtables_within_the_write_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_capped(dir.path());
+        for i in 0..2_000 {
+            let key = format!("key-{i:06}");
+            for table in TABLES {
+                KeyValueDB::insert(&db, table, &key, &ROW).expect("insert");
+                db.write_buffer.wait_for_seal();
+                assert!(
+                    active_memtable_bytes(&db) <= CAP + counted(key.len()),
+                    "{} bytes active after row {i} of {table}",
+                    active_memtable_bytes(&db)
+                );
+            }
+        }
+        for i in 0..2_000 {
+            let key = format!("key-{i:06}");
+            for table in TABLES {
+                KeyValueDB::remove(&db, table, &key).expect("remove");
+                db.write_buffer.wait_for_seal();
+                assert!(
+                    active_memtable_bytes(&db) <= CAP + counted(key.len()),
+                    "{} bytes active after removing row {i} of {table}",
+                    active_memtable_bytes(&db)
+                );
+            }
+        }
+        for table in TABLES {
+            assert!(KeyValueDB::keys(&db, table).expect("keys").is_empty());
+        }
+    }
+
+    /// The same through transactions of fifteen rows in each of five
+    /// tables, as an archive prune writes them; every row stays readable
+    /// until it is removed.
+    #[cfg(feature = "transactional")]
+    #[test]
+    fn transactions_keep_the_active_memtables_within_the_write_buffer() {
+        use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
+
+        const ROWS: usize = 3_000;
+        const CHUNK: usize = 15;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_capped(dir.path());
+        let one_commit = (CHUNK * TABLES.len()) as u64 * counted("key-000000".len());
+
+        for chunk in (0..ROWS).collect::<Vec<_>>().chunks(CHUNK) {
+            let mut write = TransactionalKVDB::begin_write(&db).expect("begin_write");
+            for i in chunk {
+                for table in TABLES {
+                    write
+                        .insert(table, &format!("key-{i:06}"), &ROW)
+                        .expect("insert");
+                }
+            }
+            write.commit().expect("commit");
+            db.write_buffer.wait_for_seal();
+            assert!(
+                active_memtable_bytes(&db) <= CAP + one_commit,
+                "{} bytes active after inserting rows {chunk:?}",
+                active_memtable_bytes(&db)
+            );
+        }
+        for chunk in (0..ROWS).collect::<Vec<_>>().chunks(CHUNK) {
+            let mut write = TransactionalKVDB::begin_write(&db).expect("begin_write");
+            for i in chunk {
+                for table in TABLES {
+                    write.remove(table, &format!("key-{i:06}")).expect("remove");
+                }
+            }
+            write.commit().expect("commit");
+            db.write_buffer.wait_for_seal();
+            assert!(
+                active_memtable_bytes(&db) <= CAP + one_commit,
+                "{} bytes active after removing rows {chunk:?}",
+                active_memtable_bytes(&db)
+            );
+            let read = TransactionalKVDB::begin_read(&db).expect("begin_read");
+            let next = chunk.last().expect("chunk") + 1;
+            if next < ROWS {
+                assert_eq!(
+                    read.get(TABLES[0], &format!("key-{next:06}"))
+                        .expect("get")
+                        .as_deref(),
+                    Some(&ROW[..])
+                );
+            }
+        }
+    }
+
+    /// The writes of a critical store's commit, as hydra-app's critical
+    /// database applies them through `batch_commit`: each removal comes with
+    /// a write of the store's version counter, one row written over at every
+    /// commit, which a memtable keeps once per write until it is sealed.
+    #[cfg(feature = "transactional")]
+    #[test]
+    fn counter_writes_beside_removals_keep_the_active_memtables_within_the_write_buffer() {
+        use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB, WriteOp};
+
+        const ROWS: u64 = 6_000;
+        const COUNTER_TABLE: &str = "global_version";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_capped(dir.path());
+        let removal = counted("key-000000".len());
+        let counter = counted(COUNTER_TABLE.len());
+
+        let write = TransactionalKVDB::begin_write(&db).expect("begin_write");
+        let rows = (0..ROWS)
+            .map(|i| WriteOp::Insert {
+                table_name: TABLES[0].to_string(),
+                key: format!("key-{i:06}"),
+                value: ROW.to_vec(),
+            })
+            .collect();
+        write.batch_commit(rows).expect("batch_commit");
+
+        for i in 0..ROWS {
+            let write = TransactionalKVDB::begin_write(&db).expect("begin_write");
+            write
+                .batch_commit(vec![
+                    WriteOp::Remove {
+                        table_name: TABLES[0].to_string(),
+                        key: format!("key-{i:06}"),
+                    },
+                    WriteOp::Insert {
+                        table_name: COUNTER_TABLE.to_string(),
+                        key: COUNTER_TABLE.to_string(),
+                        value: (i + 1).to_be_bytes().to_vec(),
+                    },
+                ])
+                .expect("batch_commit");
+            db.write_buffer.wait_for_seal();
+            assert!(
+                active_memtable_bytes(&db) <= CAP + removal + counter,
+                "{} bytes active after removal {i}",
+                active_memtable_bytes(&db)
+            );
+        }
+        let read = TransactionalKVDB::begin_read(&db).expect("begin_read");
+        assert_eq!(
+            read.get(COUNTER_TABLE, COUNTER_TABLE).expect("get"),
+            Some(ROWS.to_be_bytes().to_vec())
+        );
+        assert!(read.get(TABLES[0], "key-000000").expect("get").is_none());
+    }
+
+    /// With no write buffer configured nothing is sealed for it: the
+    /// memtables keep every row.
+    #[test]
+    fn no_write_buffer_seals_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = FjallDB::open_with_config(
+            dir.path(),
+            FjallConfig::default().max_memtable_size(KEYSPACE_MEMTABLE),
+        )
+        .expect("open");
+        for i in 0..2_000 {
+            KeyValueDB::insert(&db, TABLES[0], &format!("key-{i:06}"), &ROW).expect("insert");
+        }
+        let row_bytes = ("key-000000".len() + ROW.len()) as u64;
+        assert!(active_memtable_bytes(&db) >= 2_000 * row_bytes);
     }
 }

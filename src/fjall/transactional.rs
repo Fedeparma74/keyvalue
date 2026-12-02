@@ -6,7 +6,7 @@ use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase, Snapshot};
 
 use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
 
-use super::{FjallDB, META_DELETED_KEYSPACE, byte_bound};
+use super::{FjallDB, META_DELETED_KEYSPACE, WriteBuffer, byte_bound};
 
 fn lock_poisoned() -> io::Error {
     io::Error::other("RwLock poisoned")
@@ -47,6 +47,8 @@ pub struct WriteTransaction {
     tx_recreated_tables: HashSet<String>,
     global_deleted_tables: Arc<RwLock<HashSet<String>>>, // Shared global state
     max_memtable_size: u64,
+    /// The database's cap on its active memtables, kept once this commits.
+    write_buffer: WriteBuffer,
     /// Keeps this transaction counted in [`FjallDB::stats`] while it lives.
     /// Declared last, so it is dropped after the snapshot.
     #[cfg(feature = "stats")]
@@ -762,6 +764,7 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         }
 
         tx.commit().map_err(io::Error::other)?;
+        self.write_buffer.keep(&self.db);
 
         // Apply in-memory state changes AFTER successful commit
         {
@@ -886,6 +889,7 @@ impl FjallDB {
             tx_recreated_tables: HashSet::new(),
             global_deleted_tables: self.deleted_tables.clone(),
             max_memtable_size: self.max_memtable_size,
+            write_buffer: self.write_buffer.clone(),
             #[cfg(feature = "stats")]
             _ticket: ticket,
         })
