@@ -345,7 +345,15 @@ pub(crate) mod visits {
         VISITED.with(|visited| visited.set(visited.get() + 1));
     }
 
-    /// The keys read since the last call.
+    /// The keys read since the last call. Only the transactional tests read
+    /// it: the native backends' and IndexedDB's.
+    #[cfg_attr(
+        not(all(
+            feature = "transactional",
+            any(not(target_arch = "wasm32"), feature = "indexed-db")
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn take() -> u64 {
         VISITED.with(|visited| visited.replace(0))
     }
