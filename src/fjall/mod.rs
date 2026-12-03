@@ -1129,9 +1129,9 @@ impl KeyValueDB for FjallDB {
 
     /// Seals every keyspace's active memtable, waits until fjall has written
     /// every sealed memtable to disk, then seals the journal and syncs it.
-    /// Recovery replays the active journal in full but skips the entries of a
-    /// sealed journal that each keyspace has persisted, so a reopen loads
-    /// nothing back into memory.
+    /// Recovery skips the entries each keyspace has persisted, and fjall
+    /// removes a sealed journal once all its entries are persisted, so a
+    /// reopen loads nothing back into memory and reads an empty journal.
     ///
     /// fjall reports no completion of a flush, so this checks the sealed
     /// memtable counts every 10 ms, as fjall's own `rotate_memtable_and_wait`
