@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase, Snapshot};
 
@@ -10,6 +10,28 @@ use super::{FjallDB, GroupCommit, META_DELETED_KEYSPACE, WriteBuffer, byte_bound
 
 fn lock_poisoned() -> io::Error {
     io::Error::other("RwLock poisoned")
+}
+
+/// The set of soft-deleted tables, held by a write transaction's commit
+/// from before fjall's write lock, the order in which every write takes the
+/// two, until the set agrees with what the commit wrote.
+enum DeletedTables<'a> {
+    /// Held by a commit that deletes no table and writes into none that is
+    /// deleted, so that none of its tables is deleted under it.
+    Read(RwLockReadGuard<'a, HashSet<String>>),
+    /// Held by a commit that deletes a table or writes into a deleted one.
+    Write(RwLockWriteGuard<'a, HashSet<String>>),
+}
+
+impl std::ops::Deref for DeletedTables<'_> {
+    type Target = HashSet<String>;
+
+    fn deref(&self) -> &HashSet<String> {
+        match self {
+            Self::Read(guard) => guard,
+            Self::Write(guard) => guard,
+        }
+    }
 }
 
 /// Read-only snapshot of a Fjall database.
@@ -602,6 +624,29 @@ impl WriteTransaction {
             })
             .collect()
     }
+
+    /// Takes the set of soft-deleted tables for [`KVWriteTransaction::commit`]:
+    /// for writing if the commit deletes a table or writes into a deleted
+    /// one, for reading otherwise. Taken before fjall's write lock, as
+    /// `delete_table`, `clear` and an insert into a deleted table take it: a
+    /// commit that took the two in the other order would wait for good on
+    /// any of them waiting for its write lock.
+    fn lock_deleted_tables(&self) -> io::Result<DeletedTables<'_>> {
+        let deleted = self
+            .global_deleted_tables
+            .read()
+            .map_err(|_| lock_poisoned())?;
+        if self.tx_deleted_tables.is_empty()
+            && !self.pending.keys().any(|table| deleted.contains(table))
+        {
+            return Ok(DeletedTables::Read(deleted));
+        }
+        drop(deleted);
+        self.global_deleted_tables
+            .write()
+            .map(DeletedTables::Write)
+            .map_err(|_| lock_poisoned())
+    }
 }
 
 /// `bound` as a bound of a map keyed by `String`.
@@ -699,6 +744,7 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
             .keyspace(META_DELETED_KEYSPACE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
 
+        let deleted_tables = self.lock_deleted_tables()?;
         let under_way = self.group_commit.begin();
         let mut tx = self.db.write_tx();
 
@@ -738,12 +784,7 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
             }
 
             // remove table from deleted meta if it was previously deleted (undelete)
-            let was_deleted = self
-                .global_deleted_tables
-                .read()
-                .map_err(|_| lock_poisoned())?
-                .contains(table);
-            if was_deleted {
+            if deleted_tables.contains(table) {
                 tx.remove(&meta_deleted_keyspace, table.as_bytes());
                 tables_to_undelete.push(table.clone());
             }
@@ -770,18 +811,19 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         let landed = under_way.landed();
         self.write_buffer.keep(&self.db);
 
-        // Apply in-memory state changes AFTER successful commit
-        {
-            let mut guard = self
-                .global_deleted_tables
-                .write()
-                .map_err(|_| lock_poisoned())?;
-            for table in tables_to_undelete {
-                guard.remove(&table);
+        // Apply in-memory state changes AFTER successful commit, and release
+        // the set before the wait: a commit under way may need it to land.
+        match deleted_tables {
+            DeletedTables::Write(mut guard) => {
+                for table in tables_to_undelete {
+                    guard.remove(&table);
+                }
+                for table in tables_to_delete {
+                    guard.insert(table);
+                }
             }
-            for table in tables_to_delete {
-                guard.insert(table);
-            }
+            // Held only by a commit that has no change to make to the set.
+            DeletedTables::Read(guard) => drop(guard),
         }
 
         landed.on_disk(&self.db)
@@ -1000,5 +1042,148 @@ mod recovery_tests {
         db.try_recover_from_poison()
             .expect("recovery succeeds once no transaction holds the database");
         TransactionalKVDB::begin_read(&db).expect("database usable after recovery");
+    }
+}
+
+#[cfg(test)]
+mod lock_order_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::KeyValueDB;
+
+    use super::super::{FjallConfig, FjallDurability};
+    use super::*;
+
+    const TABLE: &str = "payments";
+    /// The threads committing write transactions to [`TABLE`] at once.
+    const COMMITTERS: usize = 6;
+    /// The rounds in which [`TABLE`] is deleted and written again.
+    const ROUNDS: usize = 200;
+    /// How long the threads may go with no commit and no round before the
+    /// test calls them stopped.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    fn open(dir: &std::path::Path, durability: FjallDurability) -> FjallDB {
+        FjallDB::open_with_config(dir, FjallConfig::default().durability(durability)).expect("open")
+    }
+
+    /// Runs [`ROUNDS`] rounds of `delete` and an insert into the deleted
+    /// [`TABLE`] on one thread, against [`COMMITTERS`] threads that commit
+    /// write transactions to it, and fails once nothing has moved for
+    /// [`PATIENCE`]. The last round's insert is read back, before and after
+    /// a reopen.
+    fn delete_beside_transaction_commits(durability: FjallDurability, delete: fn(&FjallDB)) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(dir.path(), durability);
+        let done = Arc::new(AtomicBool::new(false));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let rounds = Arc::new(AtomicUsize::new(0));
+
+        let committers: Vec<_> = (0..COMMITTERS)
+            .map(|thread| {
+                let (db, done, commits) = (db.clone(), done.clone(), commits.clone());
+                std::thread::spawn(move || {
+                    let mut i = 0usize;
+                    while !done.load(Ordering::Acquire) {
+                        let mut tx = TransactionalKVDB::begin_write(&db).expect("begin_write");
+                        tx.insert(TABLE, &format!("{thread}-{i}"), b"value")
+                            .expect("insert");
+                        tx.commit().expect("commit");
+                        commits.fetch_add(1, Ordering::Relaxed);
+                        i += 1;
+                    }
+                })
+            })
+            .collect();
+        let deleter = {
+            let (db, commits, rounds) = (db.clone(), commits.clone(), rounds.clone());
+            std::thread::spawn(move || {
+                // Starts once the transactions are committing.
+                while commits.load(Ordering::Relaxed) < COMMITTERS {
+                    std::thread::yield_now();
+                }
+                for round in 0..ROUNDS {
+                    delete(&db);
+                    KeyValueDB::insert(&db, TABLE, &format!("again-{round}"), b"value")
+                        .expect("insert into a deleted table");
+                    rounds.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+
+        let mut moved = (0, 0);
+        let mut since = Instant::now();
+        while !deleter.is_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = (
+                rounds.load(Ordering::Relaxed),
+                commits.load(Ordering::Relaxed),
+            );
+            if now != moved {
+                moved = now;
+                since = Instant::now();
+            }
+            // Threads that stopped for good never end: the test leaves them.
+            assert!(
+                since.elapsed() < PATIENCE,
+                "{durability:?}: stopped for good after {} rounds of {ROUNDS} and {} \
+                 transaction commits",
+                now.0,
+                now.1
+            );
+        }
+        done.store(true, Ordering::Release);
+        deleter.join().expect("the deleting thread");
+        for committer in committers {
+            committer.join().expect("a committing thread");
+        }
+
+        let last = format!("again-{}", ROUNDS - 1);
+        assert_eq!(
+            KeyValueDB::get(&db, TABLE, &last).expect("get"),
+            Some(b"value".to_vec())
+        );
+        drop(db);
+        let db = open(dir.path(), durability);
+        assert_eq!(
+            KeyValueDB::get(&db, TABLE, &last).expect("get after a reopen"),
+            Some(b"value".to_vec())
+        );
+    }
+
+    fn delete_table(db: &FjallDB) {
+        KeyValueDB::delete_table(db, TABLE).expect("delete_table");
+    }
+
+    fn clear(db: &FjallDB) {
+        KeyValueDB::clear(db).expect("clear");
+    }
+
+    /// `delete_table` and an insert into the deleted table take
+    /// `deleted_tables` and fjall's write lock in the order the write
+    /// transactions' commits take them, so neither waits for good.
+    #[test]
+    fn a_table_deleted_and_written_again_beside_transaction_commits_stops_nothing() {
+        delete_beside_transaction_commits(FjallDurability::Buffer, delete_table);
+    }
+
+    /// The same where every commit waits for a sync of the journal.
+    #[test]
+    fn a_table_deleted_and_written_again_beside_synced_transaction_commits_stops_nothing() {
+        delete_beside_transaction_commits(FjallDurability::SyncData, delete_table);
+    }
+
+    /// The same for `clear`.
+    #[test]
+    fn a_cleared_database_written_again_beside_transaction_commits_stops_nothing() {
+        delete_beside_transaction_commits(FjallDurability::Buffer, clear);
+    }
+
+    /// The same for `clear`, where every commit waits for a sync of the
+    /// journal.
+    #[test]
+    fn a_cleared_database_written_again_beside_synced_transaction_commits_stops_nothing() {
+        delete_beside_transaction_commits(FjallDurability::SyncData, clear);
     }
 }
