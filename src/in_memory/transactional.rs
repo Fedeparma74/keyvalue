@@ -116,6 +116,46 @@ impl WriteTransaction {
         }
         merged
     }
+
+    /// `key` of `table_name` as committing this transaction now would leave
+    /// it: its own writes over `store`, the database as it is.
+    fn committed_value(&self, store: &Store, table_name: &str, key: &str) -> Option<Vec<u8>> {
+        if let Some(value) = self.pending.get(table_name).and_then(|t| t.get(key)) {
+            return value.clone();
+        }
+        if self.deleted_tables.contains(table_name) {
+            return None;
+        }
+        store.get(table_name).and_then(|t| t.get(key).cloned())
+    }
+
+    /// Applies this transaction's writes to `store`.
+    fn apply(self, store: &mut Store) {
+        for table in &self.deleted_tables {
+            store.remove(table);
+        }
+
+        for (table_name, entries) in self.pending {
+            let has_inserts = entries.values().any(|v| v.is_some());
+            if has_inserts {
+                let table_entry = store.entry(table_name).or_default();
+                for (key, value) in entries {
+                    match value {
+                        Some(val) => {
+                            table_entry.insert(key, val);
+                        }
+                        None => {
+                            table_entry.remove(&key);
+                        }
+                    }
+                }
+            } else if let Some(table_entry) = store.get_mut(&table_name) {
+                for (key, _) in entries {
+                    table_entry.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -326,33 +366,9 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
     fn commit(self) -> Result<(), io::Error> {
         // A single write lock makes the commit truly atomic: no concurrent
         // reader or writer can observe a partially-applied state.
-        let mut store = self.db.write()?;
-
-        for table in &self.deleted_tables {
-            store.remove(table);
-        }
-
-        for (table_name, entries) in self.pending {
-            let has_inserts = entries.values().any(|v| v.is_some());
-            if has_inserts {
-                let table_entry = store.entry(table_name).or_default();
-                for (key, value) in entries {
-                    match value {
-                        Some(val) => {
-                            table_entry.insert(key, val);
-                        }
-                        None => {
-                            table_entry.remove(&key);
-                        }
-                    }
-                }
-            } else if let Some(table_entry) = store.get_mut(&table_name) {
-                for (key, _) in entries {
-                    table_entry.remove(&key);
-                }
-            }
-        }
-
+        let db = self.db.clone();
+        let mut store = db.write()?;
+        self.apply(&mut store);
         Ok(())
     }
 
@@ -365,6 +381,11 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         ops: Vec<super::super::transactional::WriteOp>,
     ) -> Result<(), io::Error> {
         use super::super::transactional::WriteOp;
+        // The store stays locked from the first operation to the last
+        // write: a requirement is read in the store as the batch commits
+        // into it.
+        let db = self.db.clone();
+        let mut store = db.write()?;
         for op in ops {
             match op {
                 WriteOp::Insert {
@@ -397,9 +418,19 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
                 WriteOp::Clear => {
                     self.clear()?;
                 }
+                WriteOp::Require {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    if self.committed_value(&store, &table_name, &key) != value {
+                        return Err(crate::RequirementFailed { table_name, key }.into_error());
+                    }
+                }
             }
         }
-        self.commit()
+        self.apply(&mut store);
+        Ok(())
     }
 
     fn delete_table(&mut self, table_name: &str) -> Result<(), io::Error> {
@@ -617,6 +648,9 @@ mod async_impl_direct {
         }
         async fn abort(self) -> Result<(), io::Error> {
             KVWriteTransaction::abort(self)
+        }
+        async fn batch_commit(self, ops: Vec<crate::WriteOp>) -> Result<(), io::Error> {
+            KVWriteTransaction::batch_commit(self, ops)
         }
         async fn delete_table(&mut self, table_name: &str) -> Result<(), io::Error> {
             KVWriteTransaction::delete_table(self, table_name)

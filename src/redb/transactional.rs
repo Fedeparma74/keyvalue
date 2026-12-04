@@ -330,6 +330,15 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
                 WriteOp::Clear => {
                     self.clear()?;
                 }
+                WriteOp::Require {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    if KVReadTransaction::get(&self, &table_name, &key)? != value {
+                        return Err(crate::RequirementFailed { table_name, key }.into_error());
+                    }
+                }
             }
         }
         self.commit()

@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase, Snapshot};
 
-use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
+use crate::{KVReadTransaction, KVWriteTransaction, RequirementFailed, TransactionalKVDB, WriteOp};
 
 use super::{FjallDB, GroupCommit, META_DELETED_KEYSPACE, WriteBuffer, byte_bound};
 
@@ -32,6 +32,18 @@ impl std::ops::Deref for DeletedTables<'_> {
             Self::Write(guard) => guard,
         }
     }
+}
+
+/// A [`WriteOp::Require`] of a batch, with what the transaction's writes
+/// before it say of its key.
+struct Requirement {
+    table: String,
+    key: String,
+    value: Option<Vec<u8>>,
+    /// Whether it holds, when the transaction's writes before it settle its
+    /// key; `None` when the key is read in the database as the batch
+    /// commits.
+    settled: Option<bool>,
 }
 
 /// Read-only snapshot of a Fjall database.
@@ -591,6 +603,20 @@ impl<'a> KVReadTransaction<'a> for WriteTransaction {
 }
 
 impl WriteTransaction {
+    /// `key` of `table` as this transaction's own writes leave it, when they
+    /// settle it: written or removed by them, in a table they delete, or in
+    /// the meta keyspace, which holds no rows.
+    fn own_value(&self, table: &str, key: &str) -> Option<Option<&Vec<u8>>> {
+        if table == META_DELETED_KEYSPACE {
+            return Some(None);
+        }
+        if let Some(value) = self.pending.get(table).and_then(|map| map.get(key)) {
+            return Some(value.as_ref());
+        }
+        (self.tx_deleted_tables.contains(table) || self.tx_recreated_tables.contains(table))
+            .then_some(None)
+    }
+
     /// Whether `table` can hold rows for this transaction: not the meta
     /// keyspace, and not deleted, here or before the transaction began.
     fn reads_table(&self, table: &str) -> Result<bool, io::Error> {
@@ -739,6 +765,72 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
     }
 
     fn commit(self) -> Result<(), io::Error> {
+        self.commit_held_to(Vec::new())
+    }
+
+    fn abort(self) -> Result<(), io::Error> {
+        Ok(())
+    }
+
+    fn batch_commit(mut self, ops: Vec<WriteOp>) -> Result<(), io::Error> {
+        let mut requirements = Vec::new();
+        for op in ops {
+            match op {
+                WriteOp::Insert {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    if self.tx_deleted_tables.remove(&table_name) {
+                        self.tx_recreated_tables.insert(table_name.clone());
+                    }
+                    self.pending
+                        .entry(table_name)
+                        .or_default()
+                        .insert(key, Some(value));
+                }
+                WriteOp::Remove { table_name, key } => {
+                    if !self.tx_deleted_tables.contains(&table_name) {
+                        self.pending
+                            .entry(table_name)
+                            .or_default()
+                            .insert(key, None);
+                    }
+                }
+                WriteOp::DeleteTable { table_name } => {
+                    self.tx_recreated_tables.remove(&table_name);
+                    self.delete_table(&table_name)?;
+                }
+                WriteOp::Clear => {
+                    self.tx_recreated_tables.clear();
+                    self.clear()?;
+                }
+                WriteOp::Require {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    let settled = self
+                        .own_value(&table_name, &key)
+                        .map(|own| own == value.as_ref());
+                    requirements.push(Requirement {
+                        table: table_name,
+                        key,
+                        value,
+                        settled,
+                    });
+                }
+            }
+        }
+        self.commit_held_to(requirements)
+    }
+}
+
+impl WriteTransaction {
+    /// Commits this transaction if each of `requirements` holds, read in
+    /// order once fjall's write lock is held and before anything is written;
+    /// otherwise writes nothing and fails with the first that does not.
+    fn commit_held_to(self, requirements: Vec<Requirement>) -> Result<(), io::Error> {
         let meta_deleted_keyspace = self
             .db
             .keyspace(META_DELETED_KEYSPACE, KeyspaceCreateOptions::default)
@@ -747,6 +839,37 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         let deleted_tables = self.lock_deleted_tables()?;
         let under_way = self.group_commit.begin();
         let mut tx = self.db.write_tx();
+
+        // Nothing is written yet, and nothing else can write: a key read
+        // here is the one the commit writes over. A failed requirement drops
+        // the write transaction, which writes nothing.
+        for requirement in requirements {
+            let holds = match requirement.settled {
+                Some(holds) => holds,
+                None => {
+                    let table = &requirement.table;
+                    let found = if deleted_tables.contains(table) || !self.db.keyspace_exists(table)
+                    {
+                        None
+                    } else {
+                        let ks = self
+                            .db
+                            .keyspace(table, || self.ks_options())
+                            .map_err(io::Error::other)?;
+                        tx.get(&ks, requirement.key.as_bytes())
+                            .map_err(io::Error::other)?
+                    };
+                    found.as_deref() == requirement.value.as_deref()
+                }
+            };
+            if !holds {
+                let failed = RequirementFailed {
+                    table_name: requirement.table,
+                    key: requirement.key,
+                };
+                return Err(failed.into_error());
+            }
+        }
 
         // Collect state changes to apply after successful commit
         let mut tables_to_undelete = Vec::new();
@@ -827,51 +950,6 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         }
 
         landed.on_disk(&self.db)
-    }
-
-    fn abort(self) -> Result<(), io::Error> {
-        Ok(())
-    }
-
-    fn batch_commit(
-        mut self,
-        ops: Vec<super::super::transactional::WriteOp>,
-    ) -> Result<(), io::Error> {
-        use super::super::transactional::WriteOp;
-        for op in ops {
-            match op {
-                WriteOp::Insert {
-                    table_name,
-                    key,
-                    value,
-                } => {
-                    if self.tx_deleted_tables.remove(&table_name) {
-                        self.tx_recreated_tables.insert(table_name.clone());
-                    }
-                    self.pending
-                        .entry(table_name)
-                        .or_default()
-                        .insert(key, Some(value));
-                }
-                WriteOp::Remove { table_name, key } => {
-                    if !self.tx_deleted_tables.contains(&table_name) {
-                        self.pending
-                            .entry(table_name)
-                            .or_default()
-                            .insert(key, None);
-                    }
-                }
-                WriteOp::DeleteTable { table_name } => {
-                    self.tx_recreated_tables.remove(&table_name);
-                    self.delete_table(&table_name)?;
-                }
-                WriteOp::Clear => {
-                    self.tx_recreated_tables.clear();
-                    self.clear()?;
-                }
-            }
-        }
-        self.commit()
     }
 }
 

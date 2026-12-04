@@ -1486,6 +1486,412 @@ mod tests {
     }
 
     // =======================================================================
+    // batch_commit with requirements
+    // =======================================================================
+
+    // --- InMemoryDB
+
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    #[test]
+    fn test_batch_commit_require_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_batch_commit_require(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    #[test]
+    fn test_batch_commit_require_reads_at_commit_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_batch_commit_require_reads_at_commit(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    #[test]
+    fn test_batch_commit_require_under_contention_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_batch_commit_require_under_contention(&db);
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_reads_at_commit_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_async_batch_commit_require_reads_at_commit(&db).await;
+    }
+
+    // --- RedbDB: a write transaction excludes every other from its start, so
+    // no write can come between its start and its commit.
+
+    #[cfg(all(feature = "transactional", feature = "redb"))]
+    #[test]
+    fn test_batch_commit_require_redb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_redb");
+        let db = keyvalue::redb::RedbDB::open(&path).unwrap();
+        common::test_batch_commit_require(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "redb"))]
+    #[test]
+    fn test_batch_commit_require_under_contention_redb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_contention_redb");
+        let db = keyvalue::redb::RedbDB::open(&path).unwrap();
+        common::test_batch_commit_require_under_contention(&db);
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "redb"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_redb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_async_redb");
+        let db = keyvalue::redb::RedbDB::open(&path).unwrap();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    // --- FjallDB
+
+    #[cfg(all(feature = "transactional", feature = "fjall"))]
+    #[test]
+    fn test_batch_commit_require_fjall() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_fjall");
+        let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
+        common::test_batch_commit_require(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "fjall"))]
+    #[test]
+    fn test_batch_commit_require_reads_at_commit_fjall() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_at_commit_fjall");
+        let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
+        common::test_batch_commit_require_reads_at_commit(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "fjall"))]
+    #[test]
+    fn test_batch_commit_require_under_contention_fjall() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_contention_fjall");
+        let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
+        common::test_batch_commit_require_under_contention(&db);
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "fjall"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_fjall() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_async_fjall");
+        let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "fjall"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_reads_at_commit_fjall() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_async_at_commit_fjall");
+        let db = keyvalue::fjall::FjallDB::open(&path).unwrap();
+        common::test_async_batch_commit_require_reads_at_commit(&db).await;
+    }
+
+    // --- RocksDB
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_rocksdb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_rocks");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        common::test_batch_commit_require(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_reads_at_commit_rocksdb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_at_commit_rocks");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        common::test_batch_commit_require_reads_at_commit(&db);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_under_contention_rocksdb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_contention_rocks");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        common::test_batch_commit_require_under_contention(&db);
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "rocksdb"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_rocksdb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_async_rocks");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "rocksdb"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_reads_at_commit_rocksdb() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_async_at_commit_rocks");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        common::test_async_batch_commit_require_reads_at_commit(&db).await;
+    }
+
+    /// A requirement on RocksDB holds against the writes made outside
+    /// transactions too. One thread writes the key a value of its own with a
+    /// plain insert, each time a batch has replaced its last one; the others
+    /// replace the key with batches held to the value they read. A plain
+    /// insert that landed between a batch's requirement and its write would
+    /// be replaced by a batch held to another value: so each value of the
+    /// thread's must be one a batch that replaced it was held to.
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_rocksdb_against_plain_writes() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use keyvalue::{KVWriteTransaction, KeyValueDB, TransactionalKVDB};
+
+        const BATCH_THREADS: usize = 4;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_rocks_plain");
+        let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
+        let get = || KeyValueDB::get(&db, "flags", "k").unwrap();
+        KeyValueDB::insert(&db, "flags", "k", b"start").unwrap();
+
+        let held_by_applied_batches = Mutex::new(Vec::new());
+        let plain_values = Mutex::new(Vec::new());
+        let batch_threads_done = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..BATCH_THREADS {
+                let (db, get) = (&db, &get);
+                let (held_by_applied_batches, batch_threads_done) =
+                    (&held_by_applied_batches, &batch_threads_done);
+                scope.spawn(move || {
+                    for i in 0..100 {
+                        let held = get().unwrap();
+                        let value = format!("batch {thread} {i}").into_bytes();
+                        let result = db.begin_write().unwrap().batch_commit(vec![
+                            common::require_op("flags", "k", Some(&held)),
+                            common::insert_op("flags", "k", &value),
+                        ]);
+                        match result {
+                            Ok(()) => held_by_applied_batches.lock().unwrap().push(held),
+                            Err(error) if common::failed_requirement(&error).is_some() => {}
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    }
+                    batch_threads_done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            scope.spawn(|| {
+                let mut last = None;
+                let mut i = 0;
+                while batch_threads_done.load(Ordering::SeqCst) < BATCH_THREADS {
+                    if get() == last {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let value = format!("plain {i}").into_bytes();
+                    i += 1;
+                    KeyValueDB::insert(&db, "flags", "k", &value).unwrap();
+                    plain_values.lock().unwrap().push(value.clone());
+                    last = Some(value);
+                }
+            });
+        });
+
+        let held_by_applied_batches = held_by_applied_batches.into_inner().unwrap();
+        let last = get();
+        for value in plain_values.into_inner().unwrap() {
+            if Some(&value) != last.as_ref() {
+                assert!(
+                    held_by_applied_batches.contains(&value),
+                    "a batch replaced {:?} held to another value",
+                    String::from_utf8_lossy(&value)
+                );
+            }
+        }
+    }
+
+    // --- SqliteDB (async only): `BEGIN IMMEDIATE` excludes every other
+    // write transaction from its start.
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "sqlite"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_sqlite() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("require_sqlite");
+        let db = keyvalue::sqlite::SqliteDB::open(&path).await.unwrap();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    // --- The traits' own batch_commit, for a transaction that does not
+    // provide one: it cannot read a requirement in the step that commits.
+
+    /// A write transaction that leaves `batch_commit` to the trait.
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    struct TraitBatch(keyvalue::in_memory::WriteTransaction);
+
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    impl<'a> keyvalue::KVReadTransaction<'a> for TraitBatch {
+        fn get(&self, table_name: &str, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+            keyvalue::KVReadTransaction::get(&self.0, table_name, key)
+        }
+        fn iter(&self, table_name: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+            keyvalue::KVReadTransaction::iter(&self.0, table_name)
+        }
+        fn table_names(&self) -> std::io::Result<Vec<String>> {
+            keyvalue::KVReadTransaction::table_names(&self.0)
+        }
+        fn iter_range(
+            &self,
+            table_name: &str,
+            range: keyvalue::KeyRange,
+        ) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+            keyvalue::KVReadTransaction::iter_range(&self.0, table_name, range)
+        }
+    }
+
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    impl<'a> keyvalue::KVWriteTransaction<'a> for TraitBatch {
+        fn insert(
+            &mut self,
+            table_name: &str,
+            key: &str,
+            value: &[u8],
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            keyvalue::KVWriteTransaction::insert(&mut self.0, table_name, key, value)
+        }
+        fn remove(&mut self, table_name: &str, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+            keyvalue::KVWriteTransaction::remove(&mut self.0, table_name, key)
+        }
+        fn commit(self) -> std::io::Result<()> {
+            keyvalue::KVWriteTransaction::commit(self.0)
+        }
+        fn abort(self) -> std::io::Result<()> {
+            keyvalue::KVWriteTransaction::abort(self.0)
+        }
+    }
+
+    #[cfg(all(feature = "transactional", feature = "in-memory"))]
+    #[test]
+    fn test_batch_commit_require_refused_by_the_trait() {
+        use keyvalue::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
+
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        let error = TraitBatch(db.begin_write().unwrap())
+            .batch_commit(vec![
+                common::insert_op("data", "a", b"a"),
+                common::require_op("data", "a", Some(b"a")),
+            ])
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(db.begin_read().unwrap().get("data", "a").unwrap(), None);
+
+        // A batch without a requirement is applied as before.
+        TraitBatch(db.begin_write().unwrap())
+            .batch_commit(vec![common::insert_op("data", "a", b"a")])
+            .unwrap();
+        assert_eq!(
+            db.begin_read().unwrap().get("data", "a").unwrap(),
+            Some(b"a".to_vec())
+        );
+    }
+
+    /// An async write transaction that leaves `batch_commit` to the trait.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    struct AsyncTraitBatch(keyvalue::in_memory::WriteTransaction);
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[async_trait::async_trait]
+    impl<'a> keyvalue::AsyncKVReadTransaction<'a> for AsyncTraitBatch {
+        async fn get(&self, table_name: &str, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+            keyvalue::KVReadTransaction::get(&self.0, table_name, key)
+        }
+        async fn iter(&self, table_name: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+            keyvalue::KVReadTransaction::iter(&self.0, table_name)
+        }
+        async fn table_names(&self) -> std::io::Result<Vec<String>> {
+            keyvalue::KVReadTransaction::table_names(&self.0)
+        }
+        async fn iter_range(
+            &self,
+            table_name: &str,
+            range: keyvalue::KeyRange,
+        ) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+            keyvalue::KVReadTransaction::iter_range(&self.0, table_name, range)
+        }
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[async_trait::async_trait]
+    impl<'a> keyvalue::AsyncKVWriteTransaction<'a> for AsyncTraitBatch {
+        async fn insert(
+            &mut self,
+            table_name: &str,
+            key: &str,
+            value: &[u8],
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            keyvalue::KVWriteTransaction::insert(&mut self.0, table_name, key, value)
+        }
+        async fn remove(
+            &mut self,
+            table_name: &str,
+            key: &str,
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            keyvalue::KVWriteTransaction::remove(&mut self.0, table_name, key)
+        }
+        async fn commit(self) -> std::io::Result<()> {
+            keyvalue::KVWriteTransaction::commit(self.0)
+        }
+        async fn abort(self) -> std::io::Result<()> {
+            keyvalue::KVWriteTransaction::abort(self.0)
+        }
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[tokio::test]
+    async fn test_async_batch_commit_require_refused_by_the_trait() {
+        use keyvalue::{AsyncKVWriteTransaction, KVReadTransaction, TransactionalKVDB};
+
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        let error = AsyncTraitBatch(db.begin_write().unwrap())
+            .batch_commit(vec![
+                common::insert_op("data", "a", b"a"),
+                common::require_op("data", "a", Some(b"a")),
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(db.begin_read().unwrap().get("data", "a").unwrap(), None);
+
+        // A batch without a requirement is applied as before.
+        AsyncTraitBatch(db.begin_write().unwrap())
+            .batch_commit(vec![common::insert_op("data", "a", b"a")])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.begin_read().unwrap().get("data", "a").unwrap(),
+            Some(b"a".to_vec())
+        );
+    }
+
+    // =======================================================================
     // try_recover
     // =======================================================================
 

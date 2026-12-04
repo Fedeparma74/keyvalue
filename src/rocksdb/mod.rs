@@ -6,7 +6,7 @@
 use std::{
     io,
     path::Path,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard},
 };
 
 use rust_rocksdb::{
@@ -28,6 +28,19 @@ const DEFAULT_CF: &str = "default";
 
 /// Multi-threaded RocksDB column-family type alias.
 type Rocks = DBWithThreadMode<MultiThreaded>;
+
+/// Holds `gate` for a write that other writes may run beside.
+///
+/// The gate guards no data, so a poisoned one is taken as it is.
+fn write_beside(gate: &RwLock<()>) -> RwLockReadGuard<'_, ()> {
+    gate.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Holds `gate` for a write no other write may run beside.
+#[cfg(feature = "transactional")]
+fn write_alone(gate: &RwLock<()>) -> std::sync::RwLockWriteGuard<'_, ()> {
+    gate.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Compression algorithm for RocksDB data blocks.
 ///
@@ -689,6 +702,10 @@ pub struct RocksDB {
     path: String,
     opts: Arc<Options>,
     write_opts: Option<Arc<WriteOptions>>,
+    /// Taken by every write: alone by a transaction's batch held to a
+    /// requirement, from reading the requirement to its last write, beside
+    /// one another by all other writes.
+    write_gate: Arc<RwLock<()>>,
 }
 
 #[cfg(feature = "tokio")]
@@ -1048,6 +1065,7 @@ impl RocksDB {
             path: path_str,
             opts: Arc::new(opts),
             write_opts: write_opts.map(Arc::new),
+            write_gate: Arc::new(RwLock::new(())),
         })
     }
 }
@@ -1064,6 +1082,7 @@ impl KeyValueDB for RocksDB {
             ));
         }
 
+        let _writing = write_beside(&self.write_gate);
         let inner = self.inner()?;
         let db = &*inner;
 
@@ -1129,6 +1148,7 @@ impl KeyValueDB for RocksDB {
             ));
         }
 
+        let _writing = write_beside(&self.write_gate);
         let inner = self.inner()?;
         let db = &*inner;
 
@@ -1282,6 +1302,7 @@ impl KeyValueDB for RocksDB {
             ));
         }
 
+        let _writing = write_beside(&self.write_gate);
         let inner = self.inner()?;
         let db = &*inner;
 
@@ -1293,6 +1314,7 @@ impl KeyValueDB for RocksDB {
     }
 
     fn clear(&self) -> Result<(), io::Error> {
+        let _writing = write_beside(&self.write_gate);
         let current_tables = Rocks::list_cf(&self.opts, &self.path)
             .map_err(io::Error::other)?
             .into_iter()

@@ -373,6 +373,15 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
                 WriteOp::Clear => {
                     self.clear().await?;
                 }
+                WriteOp::Require {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    if self.get(&table_name, &key).await? != value {
+                        return Err(crate::RequirementFailed { table_name, key }.into_error());
+                    }
+                }
             }
         }
         self.commit().await

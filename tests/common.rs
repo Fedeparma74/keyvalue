@@ -2482,6 +2482,730 @@ pub async fn test_async_batch_commit<D: keyvalue::AsyncTransactionalKVDB>(db: &D
 }
 
 // ---------------------------------------------------------------------------
+// batch_commit with requirements
+// ---------------------------------------------------------------------------
+
+/// An insert of `value` under `key` of `table_name`, for a batch.
+#[cfg(feature = "transactional")]
+pub fn insert_op(table_name: &str, key: &str, value: &[u8]) -> keyvalue::WriteOp {
+    keyvalue::WriteOp::Insert {
+        table_name: table_name.to_string(),
+        key: key.to_string(),
+        value: value.to_vec(),
+    }
+}
+
+/// A removal of `key` of `table_name`, for a batch.
+#[cfg(feature = "transactional")]
+pub fn remove_op(table_name: &str, key: &str) -> keyvalue::WriteOp {
+    keyvalue::WriteOp::Remove {
+        table_name: table_name.to_string(),
+        key: key.to_string(),
+    }
+}
+
+/// A requirement that `key` of `table_name` holds `value` (`None`: is
+/// absent), for a batch.
+#[cfg(feature = "transactional")]
+pub fn require_op(table_name: &str, key: &str, value: Option<&[u8]>) -> keyvalue::WriteOp {
+    keyvalue::WriteOp::Require {
+        table_name: table_name.to_string(),
+        key: key.to_string(),
+        value: value.map(<[u8]>::to_vec),
+    }
+}
+
+/// The requirement `error` says did not hold: its source, if that is one.
+#[cfg(feature = "transactional")]
+pub fn failed_requirement(error: &std::io::Error) -> Option<&keyvalue::RequirementFailed> {
+    std::error::Error::source(error)?.downcast_ref()
+}
+
+/// Asserts that `error` is the failure of the requirement on `key` of
+/// `table_name`.
+#[cfg(feature = "transactional")]
+pub fn assert_requirement_failed(error: &std::io::Error, table_name: &str, key: &str) {
+    let expected = keyvalue::RequirementFailed {
+        table_name: table_name.to_string(),
+        key: key.to_string(),
+    };
+    assert_eq!(failed_requirement(error), Some(&expected), "{error:?}");
+}
+
+/// Tests [`keyvalue::WriteOp::Require`] in
+/// [`keyvalue::KVWriteTransaction::batch_commit`]:
+/// * a batch whose requirement holds is applied whole;
+/// * a batch whose requirement does not hold applies nothing, creates no
+///   table, and fails with that requirement's
+///   [`keyvalue::RequirementFailed`] as the source of its error;
+/// * a requirement of `None` holds while the key is absent, in a table that
+///   does not exist too, which it does not create;
+/// * a batch held to two requirements applies only if both hold, and fails
+///   with the first in the batch that does not;
+/// * a requirement reads its key as the transaction holds it at that point
+///   of the batch: with the operations before it applied, and with the
+///   writes the transaction made before the batch.
+#[cfg(feature = "transactional")]
+pub fn test_batch_commit_require<D: keyvalue::TransactionalKVDB>(db: &D) {
+    use keyvalue::{KVReadTransaction, KVWriteTransaction, WriteOp};
+
+    let get = |table_name: &str, key: &str| db.begin_read().unwrap().get(table_name, key).unwrap();
+    let has_table = |table_name: &str| {
+        db.begin_read()
+            .unwrap()
+            .table_names()
+            .unwrap()
+            .iter()
+            .any(|name| name == table_name)
+    };
+    let batch = |ops: Vec<WriteOp>| db.begin_write().unwrap().batch_commit(ops);
+
+    batch(vec![
+        insert_op("flags", "k", b"1"),
+        insert_op("flags", "j", b"2"),
+        insert_op("data", "a", b"a"),
+    ])
+    .unwrap();
+
+    // --- a requirement that holds: the batch is applied whole --------------
+    batch(vec![
+        require_op("flags", "k", Some(b"1")),
+        insert_op("data", "b", b"b"),
+        remove_op("data", "a"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "a"), None);
+    assert_eq!(get("data", "b"), Some(b"b".to_vec()));
+
+    // --- a requirement that does not hold: nothing is applied --------------
+    let error = batch(vec![
+        insert_op("data", "c", b"c"),
+        require_op("flags", "k", Some(b"0")),
+        remove_op("data", "b"),
+        insert_op("other", "x", b"x"),
+    ])
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get("data", "c"), None);
+    assert_eq!(get("data", "b"), Some(b"b".to_vec()));
+    assert!(!has_table("other"));
+
+    // --- `None`: the key must be absent -------------------------------------
+    batch(vec![
+        require_op("flags", "absent", None),
+        insert_op("data", "d", b"d"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "d"), Some(b"d".to_vec()));
+    let error = batch(vec![
+        require_op("flags", "k", None),
+        insert_op("data", "e", b"e"),
+    ])
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get("data", "e"), None);
+    // In a table that does not exist, which the requirement does not create.
+    batch(vec![
+        require_op("missing", "k", None),
+        insert_op("data", "f", b"f"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "f"), Some(b"f".to_vec()));
+    let error = batch(vec![require_op("missing", "k", Some(b"1"))]).unwrap_err();
+    assert_requirement_failed(&error, "missing", "k");
+    assert!(!has_table("missing"));
+
+    // --- two requirements ----------------------------------------------------
+    batch(vec![
+        require_op("flags", "k", Some(b"1")),
+        require_op("flags", "j", Some(b"2")),
+        insert_op("data", "g", b"g"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "g"), Some(b"g".to_vec()));
+    // The second does not hold.
+    let error = batch(vec![
+        require_op("flags", "k", Some(b"1")),
+        insert_op("data", "h", b"h"),
+        require_op("flags", "j", Some(b"0")),
+    ])
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "j");
+    assert_eq!(get("data", "h"), None);
+    // Neither holds: the error names the first.
+    let error = batch(vec![
+        require_op("flags", "k", Some(b"0")),
+        require_op("flags", "j", Some(b"0")),
+        insert_op("data", "h", b"h"),
+    ])
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get("data", "h"), None);
+
+    // --- a requirement reads the operations before it in the batch ---------
+    // A write before it.
+    batch(vec![
+        insert_op("flags", "k", b"2"),
+        require_op("flags", "k", Some(b"2")),
+        insert_op("data", "i", b"i"),
+    ])
+    .unwrap();
+    assert_eq!(get("flags", "k"), Some(b"2".to_vec()));
+    assert_eq!(get("data", "i"), Some(b"i".to_vec()));
+    // A removal before it.
+    batch(vec![
+        remove_op("flags", "k"),
+        require_op("flags", "k", None),
+    ])
+    .unwrap();
+    assert_eq!(get("flags", "k"), None);
+    // Not a write after it: it reads the value from before that write.
+    batch(vec![
+        require_op("flags", "j", Some(b"2")),
+        insert_op("flags", "j", b"3"),
+        require_op("flags", "j", Some(b"3")),
+    ])
+    .unwrap();
+    assert_eq!(get("flags", "j"), Some(b"3".to_vec()));
+    // A value an operation before it replaced no longer holds.
+    let error = batch(vec![
+        insert_op("flags", "j", b"4"),
+        require_op("flags", "j", Some(b"3")),
+        insert_op("data", "l", b"l"),
+    ])
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "j");
+    assert_eq!(get("flags", "j"), Some(b"3".to_vec()));
+    assert_eq!(get("data", "l"), None);
+    // A table deleted before it holds nothing, until written again, and
+    // then only what was written.
+    batch(vec![
+        WriteOp::DeleteTable {
+            table_name: "flags".to_string(),
+        },
+        require_op("flags", "j", None),
+        insert_op("flags", "n", b"1"),
+        require_op("flags", "n", Some(b"1")),
+        require_op("flags", "j", None),
+    ])
+    .unwrap();
+    assert_eq!(get("flags", "j"), None);
+    assert_eq!(get("flags", "n"), Some(b"1".to_vec()));
+
+    // --- a requirement reads the transaction's writes before the batch -----
+    let mut tx = db.begin_write().unwrap();
+    tx.insert("flags", "own", b"o").unwrap();
+    tx.batch_commit(vec![
+        require_op("flags", "own", Some(b"o")),
+        insert_op("data", "m", b"m"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "m"), Some(b"m".to_vec()));
+
+    // One that does not hold commits none of them, a table they create
+    // included.
+    let mut tx = db.begin_write().unwrap();
+    tx.insert("data", "mine", b"m").unwrap();
+    tx.insert("mine", "m", b"m").unwrap();
+    let error = tx
+        .batch_commit(vec![require_op("flags", "own", Some(b"x"))])
+        .unwrap_err();
+    assert_requirement_failed(&error, "flags", "own");
+    assert_eq!(get("data", "mine"), None);
+    assert!(!has_table("mine"));
+
+    // --- a failed batch leaves the tables it deletes or clears --------------
+    let error = batch(vec![
+        WriteOp::DeleteTable {
+            table_name: "data".to_string(),
+        },
+        WriteOp::Clear,
+        insert_op("data", "fresh", b"f"),
+        require_op("flags", "own", Some(b"x")),
+    ])
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "own");
+    assert_eq!(get("data", "m"), Some(b"m".to_vec()));
+    assert_eq!(get("data", "fresh"), None);
+    assert_eq!(get("flags", "own"), Some(b"o".to_vec()));
+
+    batch(vec![WriteOp::Clear]).unwrap();
+}
+
+/// Async version of [`test_batch_commit_require`].
+#[cfg(all(feature = "async", feature = "transactional"))]
+pub async fn test_async_batch_commit_require<D: keyvalue::AsyncTransactionalKVDB>(db: &D) {
+    use keyvalue::{AsyncKVReadTransaction, AsyncKVWriteTransaction, WriteOp};
+
+    async fn get<D: keyvalue::AsyncTransactionalKVDB>(
+        db: &D,
+        table_name: &str,
+        key: &str,
+    ) -> Option<Vec<u8>> {
+        let read = db.begin_read().await.unwrap();
+        read.get(table_name, key).await.unwrap()
+    }
+    async fn has_table<D: keyvalue::AsyncTransactionalKVDB>(db: &D, table_name: &str) -> bool {
+        let read = db.begin_read().await.unwrap();
+        read.table_names()
+            .await
+            .unwrap()
+            .iter()
+            .any(|name| name == table_name)
+    }
+    async fn batch<D: keyvalue::AsyncTransactionalKVDB>(
+        db: &D,
+        ops: Vec<WriteOp>,
+    ) -> std::io::Result<()> {
+        db.begin_write().await.unwrap().batch_commit(ops).await
+    }
+
+    batch(
+        db,
+        vec![
+            insert_op("flags", "k", b"1"),
+            insert_op("flags", "j", b"2"),
+            insert_op("data", "a", b"a"),
+        ],
+    )
+    .await
+    .unwrap();
+
+    // --- a requirement that holds: the batch is applied whole --------------
+    batch(
+        db,
+        vec![
+            require_op("flags", "k", Some(b"1")),
+            insert_op("data", "b", b"b"),
+            remove_op("data", "a"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "a").await, None);
+    assert_eq!(get(db, "data", "b").await, Some(b"b".to_vec()));
+
+    // --- a requirement that does not hold: nothing is applied --------------
+    let error = batch(
+        db,
+        vec![
+            insert_op("data", "c", b"c"),
+            require_op("flags", "k", Some(b"0")),
+            remove_op("data", "b"),
+            insert_op("other", "x", b"x"),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get(db, "data", "c").await, None);
+    assert_eq!(get(db, "data", "b").await, Some(b"b".to_vec()));
+    assert!(!has_table(db, "other").await);
+
+    // --- `None`: the key must be absent -------------------------------------
+    batch(
+        db,
+        vec![
+            require_op("flags", "absent", None),
+            insert_op("data", "d", b"d"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "d").await, Some(b"d".to_vec()));
+    let error = batch(
+        db,
+        vec![require_op("flags", "k", None), insert_op("data", "e", b"e")],
+    )
+    .await
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get(db, "data", "e").await, None);
+    // In a table that does not exist, which the requirement does not create.
+    batch(
+        db,
+        vec![
+            require_op("missing", "k", None),
+            insert_op("data", "f", b"f"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "f").await, Some(b"f".to_vec()));
+    let error = batch(db, vec![require_op("missing", "k", Some(b"1"))])
+        .await
+        .unwrap_err();
+    assert_requirement_failed(&error, "missing", "k");
+    assert!(!has_table(db, "missing").await);
+
+    // --- two requirements ----------------------------------------------------
+    batch(
+        db,
+        vec![
+            require_op("flags", "k", Some(b"1")),
+            require_op("flags", "j", Some(b"2")),
+            insert_op("data", "g", b"g"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "g").await, Some(b"g".to_vec()));
+    // The second does not hold.
+    let error = batch(
+        db,
+        vec![
+            require_op("flags", "k", Some(b"1")),
+            insert_op("data", "h", b"h"),
+            require_op("flags", "j", Some(b"0")),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "j");
+    assert_eq!(get(db, "data", "h").await, None);
+    // Neither holds: the error names the first.
+    let error = batch(
+        db,
+        vec![
+            require_op("flags", "k", Some(b"0")),
+            require_op("flags", "j", Some(b"0")),
+            insert_op("data", "h", b"h"),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get(db, "data", "h").await, None);
+
+    // --- a requirement reads the operations before it in the batch ---------
+    // A write before it.
+    batch(
+        db,
+        vec![
+            insert_op("flags", "k", b"2"),
+            require_op("flags", "k", Some(b"2")),
+            insert_op("data", "i", b"i"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "flags", "k").await, Some(b"2".to_vec()));
+    assert_eq!(get(db, "data", "i").await, Some(b"i".to_vec()));
+    // A removal before it.
+    batch(
+        db,
+        vec![remove_op("flags", "k"), require_op("flags", "k", None)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "flags", "k").await, None);
+    // Not a write after it: it reads the value from before that write.
+    batch(
+        db,
+        vec![
+            require_op("flags", "j", Some(b"2")),
+            insert_op("flags", "j", b"3"),
+            require_op("flags", "j", Some(b"3")),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "flags", "j").await, Some(b"3".to_vec()));
+    // A value an operation before it replaced no longer holds.
+    let error = batch(
+        db,
+        vec![
+            insert_op("flags", "j", b"4"),
+            require_op("flags", "j", Some(b"3")),
+            insert_op("data", "l", b"l"),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "j");
+    assert_eq!(get(db, "flags", "j").await, Some(b"3".to_vec()));
+    assert_eq!(get(db, "data", "l").await, None);
+    // A table deleted before it holds nothing, until written again, and
+    // then only what was written.
+    batch(
+        db,
+        vec![
+            WriteOp::DeleteTable {
+                table_name: "flags".to_string(),
+            },
+            require_op("flags", "j", None),
+            insert_op("flags", "n", b"1"),
+            require_op("flags", "n", Some(b"1")),
+            require_op("flags", "j", None),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(get(db, "flags", "j").await, None);
+    assert_eq!(get(db, "flags", "n").await, Some(b"1".to_vec()));
+
+    // --- a requirement reads the transaction's writes before the batch -----
+    let mut tx = db.begin_write().await.unwrap();
+    tx.insert("flags", "own", b"o").await.unwrap();
+    tx.batch_commit(vec![
+        require_op("flags", "own", Some(b"o")),
+        insert_op("data", "m", b"m"),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "m").await, Some(b"m".to_vec()));
+
+    // One that does not hold commits none of them, a table they create
+    // included.
+    let mut tx = db.begin_write().await.unwrap();
+    tx.insert("data", "mine", b"m").await.unwrap();
+    tx.insert("mine", "m", b"m").await.unwrap();
+    let error = tx
+        .batch_commit(vec![require_op("flags", "own", Some(b"x"))])
+        .await
+        .unwrap_err();
+    assert_requirement_failed(&error, "flags", "own");
+    assert_eq!(get(db, "data", "mine").await, None);
+    assert!(!has_table(db, "mine").await);
+
+    // --- a failed batch leaves the tables it deletes or clears --------------
+    let error = batch(
+        db,
+        vec![
+            WriteOp::DeleteTable {
+                table_name: "data".to_string(),
+            },
+            WriteOp::Clear,
+            insert_op("data", "fresh", b"f"),
+            require_op("flags", "own", Some(b"x")),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_requirement_failed(&error, "flags", "own");
+    assert_eq!(get(db, "data", "m").await, Some(b"m".to_vec()));
+    assert_eq!(get(db, "data", "fresh").await, None);
+    assert_eq!(get(db, "flags", "own").await, Some(b"o".to_vec()));
+
+    batch(db, vec![WriteOp::Clear]).await.unwrap();
+}
+
+/// Tests that a [`keyvalue::WriteOp::Require`] is read when its batch
+/// commits: a write committed after the batch's transaction began decides
+/// it. For backends whose write transactions do not wait for one another.
+#[cfg(feature = "transactional")]
+pub fn test_batch_commit_require_reads_at_commit<D: keyvalue::TransactionalKVDB>(db: &D) {
+    use keyvalue::{KVReadTransaction, KVWriteTransaction, WriteOp};
+
+    let get = |table_name: &str, key: &str| db.begin_read().unwrap().get(table_name, key).unwrap();
+    let batch = |ops: Vec<WriteOp>| db.begin_write().unwrap().batch_commit(ops);
+
+    batch(vec![insert_op("flags", "k", b"1")]).unwrap();
+
+    // The key changed after the transaction began: the batch, held to the
+    // value from before, applies nothing.
+    let tx = db.begin_write().unwrap();
+    batch(vec![insert_op("flags", "k", b"2")]).unwrap();
+    let error = tx
+        .batch_commit(vec![
+            require_op("flags", "k", Some(b"1")),
+            insert_op("data", "a", b"a"),
+        ])
+        .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get("data", "a"), None);
+    assert_eq!(get("flags", "k"), Some(b"2".to_vec()));
+
+    // Held to the value the other write left, it applies.
+    let tx = db.begin_write().unwrap();
+    batch(vec![insert_op("flags", "k", b"3")]).unwrap();
+    tx.batch_commit(vec![
+        require_op("flags", "k", Some(b"3")),
+        insert_op("data", "a", b"a"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "a"), Some(b"a".to_vec()));
+
+    // A key another write removed is absent.
+    let tx = db.begin_write().unwrap();
+    batch(vec![remove_op("flags", "k")]).unwrap();
+    tx.batch_commit(vec![
+        require_op("flags", "k", None),
+        insert_op("data", "b", b"b"),
+    ])
+    .unwrap();
+    assert_eq!(get("data", "b"), Some(b"b".to_vec()));
+
+    // A table another write deleted holds nothing.
+    batch(vec![insert_op("flags", "k", b"4")]).unwrap();
+    let tx = db.begin_write().unwrap();
+    batch(vec![WriteOp::DeleteTable {
+        table_name: "flags".to_string(),
+    }])
+    .unwrap();
+    let error = tx
+        .batch_commit(vec![
+            require_op("flags", "k", Some(b"4")),
+            insert_op("data", "c", b"c"),
+        ])
+        .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get("data", "c"), None);
+
+    batch(vec![WriteOp::Clear]).unwrap();
+}
+
+/// Async version of [`test_batch_commit_require_reads_at_commit`].
+#[cfg(all(feature = "async", feature = "transactional"))]
+pub async fn test_async_batch_commit_require_reads_at_commit<
+    D: keyvalue::AsyncTransactionalKVDB,
+>(
+    db: &D,
+) {
+    use keyvalue::{AsyncKVReadTransaction, AsyncKVWriteTransaction, WriteOp};
+
+    async fn get<D: keyvalue::AsyncTransactionalKVDB>(
+        db: &D,
+        table_name: &str,
+        key: &str,
+    ) -> Option<Vec<u8>> {
+        let read = db.begin_read().await.unwrap();
+        read.get(table_name, key).await.unwrap()
+    }
+    async fn batch<D: keyvalue::AsyncTransactionalKVDB>(
+        db: &D,
+        ops: Vec<WriteOp>,
+    ) -> std::io::Result<()> {
+        db.begin_write().await.unwrap().batch_commit(ops).await
+    }
+
+    batch(db, vec![insert_op("flags", "k", b"1")])
+        .await
+        .unwrap();
+
+    // The key changed after the transaction began: the batch, held to the
+    // value from before, applies nothing.
+    let tx = db.begin_write().await.unwrap();
+    batch(db, vec![insert_op("flags", "k", b"2")])
+        .await
+        .unwrap();
+    let error = tx
+        .batch_commit(vec![
+            require_op("flags", "k", Some(b"1")),
+            insert_op("data", "a", b"a"),
+        ])
+        .await
+        .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get(db, "data", "a").await, None);
+    assert_eq!(get(db, "flags", "k").await, Some(b"2".to_vec()));
+
+    // Held to the value the other write left, it applies.
+    let tx = db.begin_write().await.unwrap();
+    batch(db, vec![insert_op("flags", "k", b"3")])
+        .await
+        .unwrap();
+    tx.batch_commit(vec![
+        require_op("flags", "k", Some(b"3")),
+        insert_op("data", "a", b"a"),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "a").await, Some(b"a".to_vec()));
+
+    // A key another write removed is absent.
+    let tx = db.begin_write().await.unwrap();
+    batch(db, vec![remove_op("flags", "k")]).await.unwrap();
+    tx.batch_commit(vec![
+        require_op("flags", "k", None),
+        insert_op("data", "b", b"b"),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(get(db, "data", "b").await, Some(b"b".to_vec()));
+
+    // A table another write deleted holds nothing.
+    batch(db, vec![insert_op("flags", "k", b"4")])
+        .await
+        .unwrap();
+    let tx = db.begin_write().await.unwrap();
+    batch(
+        db,
+        vec![WriteOp::DeleteTable {
+            table_name: "flags".to_string(),
+        }],
+    )
+    .await
+    .unwrap();
+    let error = tx
+        .batch_commit(vec![
+            require_op("flags", "k", Some(b"4")),
+            insert_op("data", "c", b"c"),
+        ])
+        .await
+        .unwrap_err();
+    assert_requirement_failed(&error, "flags", "k");
+    assert_eq!(get(db, "data", "c").await, None);
+
+    batch(db, vec![WriteOp::Clear]).await.unwrap();
+}
+
+/// Tests that a requirement is read and its batch written in one step, with
+/// batches from several threads at once: each adds one to a counter, held
+/// to the value it read, and reads again when that value has changed. The
+/// counter ends at the number of batches applied only if no two of them
+/// were applied on the same value.
+#[cfg(all(feature = "transactional", not(target_arch = "wasm32")))]
+pub fn test_batch_commit_require_under_contention<D: keyvalue::TransactionalKVDB>(db: &D) {
+    use keyvalue::{KVReadTransaction, KVWriteTransaction, WriteOp};
+
+    const THREADS: u64 = 8;
+    const ADDS: u64 = 50;
+
+    let read = |db: &D| -> (Vec<u8>, u64) {
+        let value = db
+            .begin_read()
+            .unwrap()
+            .get("counter", "n")
+            .unwrap()
+            .unwrap();
+        let n = u64::from_be_bytes(value.as_slice().try_into().unwrap());
+        (value, n)
+    };
+
+    db.begin_write()
+        .unwrap()
+        .batch_commit(vec![insert_op("counter", "n", &0u64.to_be_bytes())])
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                let mut added = 0;
+                while added < ADDS {
+                    let (value, n) = read(db);
+                    let result = db.begin_write().unwrap().batch_commit(vec![
+                        require_op("counter", "n", Some(&value)),
+                        insert_op("counter", "n", &(n + 1).to_be_bytes()),
+                    ]);
+                    match result {
+                        Ok(()) => added += 1,
+                        Err(error) if failed_requirement(&error).is_some() => {}
+                        Err(error) => panic!("{error:?}"),
+                    }
+                }
+            });
+        }
+    });
+
+    assert_eq!(read(db).1, THREADS * ADDS);
+    db.begin_write()
+        .unwrap()
+        .batch_commit(vec![WriteOp::Clear])
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // try_recover — sync
 // ---------------------------------------------------------------------------
 

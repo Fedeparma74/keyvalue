@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     convert::Infallible,
     io,
@@ -19,9 +19,9 @@ use js_sys::{Uint8Array, wasm_bindgen::JsValue};
 use tokio::sync::RwLock;
 
 use crate::{
-    AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncTransactionalKVDB,
+    AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncTransactionalKVDB, RequirementFailed,
     indexed_db::{
-        CommandRequestClosure, CommandResponse, IdbBounds, idb_bounds, idb_limit,
+        CommandRequestClosure, CommandResponse, ConnectionLost, IdbBounds, idb_bounds, idb_limit,
         indexed_db_error_to_io_error, keys_between, read_between, rows_between,
     },
 };
@@ -67,6 +67,8 @@ pub struct WriteTransaction {
         String, // table name
         Arc<WriteOperation>,
     )>,
+    /// Whether one of `operations` deletes a table.
+    deletes_tables: bool,
 }
 
 #[cfg_attr(all(not(target_arch = "wasm32"), feature = "std"), async_trait)]
@@ -382,6 +384,352 @@ impl WriteTransaction {
             response => Ok(response),
         }
     }
+
+    /// Commits the staged operations held to `requirements`: each is read in
+    /// the transaction that commits them, after the operations it follows,
+    /// and the first that does not hold aborts that transaction.
+    ///
+    /// Without requirements, the stores the operations write that the
+    /// database lacks are created in a version change first, and the stores
+    /// of the tables they delete are deleted in one after. With requirements,
+    /// a batch that creates or deletes a store, or that reads no store the
+    /// connection has, is applied in one version change instead: see
+    /// [`commit_in_version_change`].
+    async fn commit_held_to(self, requirements: Vec<Requirement>) -> io::Result<()> {
+        let operations = self.operations;
+        let deletes_tables = self.deletes_tables;
+        let name = self.name.clone();
+        let version = self.version.clone();
+        let commit_closure = move |db: Rc<RwLock<Database>>| {
+            let operations = operations.clone();
+            let requirements = requirements.clone();
+            let name = name.clone();
+            let version = version.clone();
+            async move {
+                let mut table_names = HashSet::new();
+                for (op_table_name, _) in &operations {
+                    table_names.insert(op_table_name.clone());
+                }
+
+                if table_names.is_empty() && requirements.is_empty() {
+                    return Ok(CommandResponse::Commit);
+                }
+
+                let mut db = db.write().await;
+                let stored: HashSet<String> = db.object_store_names().into_iter().collect();
+
+                // create object stores if they do not exist
+                let new_table_names: Vec<String> =
+                    table_names.difference(&stored).cloned().collect();
+
+                let reads_a_store = !table_names.is_empty()
+                    || requirements
+                        .iter()
+                        .any(|requirement| stored.contains(&requirement.table_name));
+                if !requirements.is_empty()
+                    && (!new_table_names.is_empty() || deletes_tables || !reads_a_store)
+                {
+                    return commit_in_version_change(
+                        &mut db,
+                        &name,
+                        &version,
+                        operations,
+                        requirements,
+                        table_names,
+                    )
+                    .await;
+                }
+
+                if !new_table_names.is_empty() {
+                    db.close();
+
+                    let current = version.load(std::sync::atomic::Ordering::SeqCst);
+                    let new_version = current
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("IndexedDB version overflow"))?;
+                    version.store(new_version, std::sync::atomic::Ordering::SeqCst);
+
+                    *db = Factory::get()
+                        .map_err(indexed_db_error_to_io_error)?
+                        .open::<Infallible>(
+                            &name,
+                            new_version,
+                            move |evt: VersionChangeEvent<Infallible>| async move {
+                                for table_name in new_table_names {
+                                    evt.build_object_store(&table_name).create()?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .map_err(indexed_db_error_to_io_error)?
+                        .into_manual_close();
+                    db.close_on_version_change();
+                }
+
+                // A requirement reads its table in the transaction if the
+                // table exists. One that does not, and that the batch does
+                // not write, holds no key: it is not created for the read.
+                let mut scope = table_names;
+                scope.extend(
+                    requirements
+                        .iter()
+                        .filter(|requirement| stored.contains(&requirement.table_name))
+                        .map(|requirement| requirement.table_name.clone()),
+                );
+
+                let deleted_tables = Rc::new(RefCell::new(HashSet::new()));
+                let deleted_tables_clone = Rc::clone(&deleted_tables);
+                let failed = Rc::new(RefCell::new(None));
+                let failed_clone = Rc::clone(&failed);
+                let readable = scope.clone();
+                let res = match db
+                    .transaction(&scope.iter().map(|s| s.as_str()).collect::<Vec<&str>>())
+                    .rw()
+                    .run::<_, Infallible>(move |tx: Transaction<Infallible>| async move {
+                        replay_held_to(
+                            &tx,
+                            operations,
+                            &requirements,
+                            &readable,
+                            &deleted_tables_clone,
+                            &failed_clone,
+                        )
+                        .await
+                    })
+                    .await
+                {
+                    Ok(()) => Ok(CommandResponse::Commit),
+                    Err(e) => Err(match failed.take() {
+                        Some(failed) => failed.into_error(),
+                        None => indexed_db_error_to_io_error(e),
+                    }),
+                };
+
+                // The tables were emptied in the transaction above, so their
+                // stores go only if it succeeded.
+                if res.is_ok() && !deleted_tables.borrow().is_empty() {
+                    db.close();
+
+                    let current = version.load(std::sync::atomic::Ordering::SeqCst);
+                    let new_version = current
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("IndexedDB version overflow"))?;
+                    version.store(new_version, std::sync::atomic::Ordering::SeqCst);
+
+                    *db = Factory::get()
+                        .map_err(indexed_db_error_to_io_error)?
+                        .open::<Infallible>(
+                            &name,
+                            new_version,
+                            move |evt: VersionChangeEvent<Infallible>| async move {
+                                for table_name in deleted_tables.borrow().iter() {
+                                    evt.delete_object_store(table_name)?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .map_err(indexed_db_error_to_io_error)?
+                        .into_manual_close();
+                    db.close_on_version_change();
+                }
+
+                res
+            }
+            .boxed_local()
+        };
+
+        let (response_sender, response_receiver) = oneshot::channel();
+        self.command_request_sender
+            .unbounded_send((Box::new(commit_closure), response_sender))
+            .map_err(|_| io::Error::other("Failed to send command request"))?;
+
+        let response = response_receiver
+            .await
+            .map_err(|_| io::Error::other("Failed to receive command response"))?;
+
+        if let CommandResponse::Commit = response {
+            return Ok(());
+        }
+        if let CommandResponse::Error(e) = response {
+            return Err(e);
+        }
+
+        Err(io::Error::other("Unexpected response type"))
+    }
+}
+
+/// A requirement of a batch, read in its transaction after the first `at`
+/// of the transaction's operations.
+#[derive(Clone)]
+struct Requirement {
+    at: usize,
+    table_name: String,
+    key: String,
+    value: Option<Vec<u8>>,
+}
+
+impl Requirement {
+    /// What the batch fails with when this requirement does not hold.
+    fn failed(&self) -> RequirementFailed {
+        RequirementFailed {
+            table_name: self.table_name.clone(),
+            key: self.key.clone(),
+        }
+    }
+}
+
+/// Commits `operations`, which write the tables `table_names`, held to
+/// `requirements`, in one version change: it creates the stores of those
+/// tables that the database lacks, replays the operations, reads each
+/// requirement after the operations it follows, and deletes the stores of the
+/// tables the operations leave deleted. A requirement that does not hold
+/// aborts it, and none of it is applied.
+///
+/// The version change opens the database one version above the connection's.
+/// A connection that missed a version change made by another one asks for a
+/// version the database has already reached, or passed: nothing is applied,
+/// and the command fails as on a lost connection, to run again on a new one.
+async fn commit_in_version_change(
+    db: &mut Database,
+    name: &str,
+    version: &AtomicU32,
+    operations: Vec<(String, Arc<WriteOperation>)>,
+    requirements: Vec<Requirement>,
+    table_names: HashSet<String>,
+) -> io::Result<CommandResponse> {
+    db.close();
+
+    let current = version.load(std::sync::atomic::Ordering::SeqCst);
+    let new_version = current
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("IndexedDB version overflow"))?;
+    version.store(new_version, std::sync::atomic::Ordering::SeqCst);
+
+    let upgraded = Rc::new(Cell::new(false));
+    let upgraded_in_version_change = Rc::clone(&upgraded);
+    let failed = Rc::new(RefCell::new(None));
+    let failed_in_version_change = Rc::clone(&failed);
+    let opened = Factory::get()
+        .map_err(indexed_db_error_to_io_error)?
+        .open::<Infallible>(
+            name,
+            new_version,
+            move |evt: VersionChangeEvent<Infallible>| async move {
+                upgraded_in_version_change.set(true);
+                let stored: HashSet<String> =
+                    evt.database().object_store_names().into_iter().collect();
+                for table_name in table_names.difference(&stored) {
+                    evt.build_object_store(table_name).create()?;
+                }
+                let readable: HashSet<String> = stored.union(&table_names).cloned().collect();
+                let deleted_tables = RefCell::new(HashSet::new());
+                replay_held_to(
+                    evt.transaction(),
+                    operations,
+                    &requirements,
+                    &readable,
+                    &deleted_tables,
+                    &failed_in_version_change,
+                )
+                .await?;
+                for table_name in deleted_tables.into_inner() {
+                    evt.delete_object_store(&table_name)?;
+                }
+                Ok(())
+            },
+        )
+        .await;
+
+    // A connection behind the database: the command runs again on a new one.
+    let behind = || {
+        io::Error::other(ConnectionLost(format!(
+            "{:?}",
+            indexed_db::Error::<Infallible>::VersionTooOld
+        )))
+    };
+    match opened {
+        Ok(opened) => {
+            *db = opened.into_manual_close();
+            db.close_on_version_change();
+            // Not upgraded: the database was at that version already.
+            if upgraded.get() {
+                Ok(CommandResponse::Commit)
+            } else {
+                Err(behind())
+            }
+        }
+        Err(e) => match failed.take() {
+            Some(failed) => Err(failed.into_error()),
+            None => Err(match e {
+                indexed_db::Error::VersionTooOld => behind(),
+                e => indexed_db_error_to_io_error(e),
+            }),
+        },
+    }
+}
+
+/// Replays `operations` in `tx`, and reads each of `requirements` after the
+/// operations it follows. The first requirement that does not hold is put in
+/// `failed`, and ends the replay with an error that aborts `tx`.
+///
+/// `readable` names the stores `tx` reaches: a requirement on a table that
+/// has none holds no key. The tables the operations leave deleted are put in
+/// `deleted_tables`.
+async fn replay_held_to(
+    tx: &Transaction<Infallible>,
+    operations: Vec<(String, Arc<WriteOperation>)>,
+    requirements: &[Requirement],
+    readable: &HashSet<String>,
+    deleted_tables: &RefCell<HashSet<String>>,
+    failed: &RefCell<Option<RequirementFailed>>,
+) -> Result<(), indexed_db::Error<Infallible>> {
+    let mut stores = HashMap::<String, Rc<ObjectStore<Infallible>>>::new();
+    let mut requirements = requirements.iter().peekable();
+    for (done, (op_table_name, op)) in operations.into_iter().enumerate() {
+        while let Some(requirement) = requirements.next_if(|r| r.at <= done) {
+            hold_to(tx, &mut stores, requirement, readable, failed).await?;
+        }
+        match op(open_store(tx, &mut stores, &op_table_name)?).await? {
+            Some(TableUpdate::Created(table_name)) => {
+                deleted_tables.borrow_mut().remove(&table_name);
+            }
+            Some(TableUpdate::Deleted(table_name)) => {
+                deleted_tables.borrow_mut().insert(table_name);
+            }
+            None => {}
+        }
+    }
+    for requirement in requirements {
+        hold_to(tx, &mut stores, requirement, readable, failed).await?;
+    }
+    Ok(())
+}
+
+/// Reads `requirement` in `tx`. If it does not hold, puts it in `failed` and
+/// returns an error that aborts `tx`.
+async fn hold_to(
+    tx: &Transaction<Infallible>,
+    stores: &mut HashMap<String, Rc<ObjectStore<Infallible>>>,
+    requirement: &Requirement,
+    readable: &HashSet<String>,
+    failed: &RefCell<Option<RequirementFailed>>,
+) -> Result<(), indexed_db::Error<Infallible>> {
+    let value = if readable.contains(&requirement.table_name) {
+        open_store(tx, stores, &requirement.table_name)?
+            .get(&JsValue::from(requirement.key.as_str()))
+            .await?
+            .map(|value| Uint8Array::from(value).to_vec())
+    } else {
+        None
+    };
+    if value == requirement.value {
+        return Ok(());
+    }
+    failed.replace(Some(requirement.failed()));
+    // Aborts the transaction, which undoes the operations replayed so far.
+    Err(indexed_db::Error::ReadOnly)
 }
 
 /// Answers `read` on the database as a write transaction has staged it.
@@ -697,6 +1045,7 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
     }
 
     async fn delete_table(&mut self, table_name: &str) -> io::Result<()> {
+        self.deletes_tables = true;
         let table_name_clone = table_name.to_string();
         let op = move |db_table: Rc<ObjectStore<Infallible>>| -> Pin<
             Box<dyn Future<Output = Result<Option<TableUpdate>, indexed_db::Error<Infallible>>>>,
@@ -725,154 +1074,7 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
     }
 
     async fn commit(self) -> io::Result<()> {
-        let operations = self.operations;
-        let name = self.name.clone();
-        let version = self.version.clone();
-        let commit_closure = move |db: Rc<RwLock<Database>>| {
-            let operations = operations.clone();
-            let name = name.clone();
-            let version = version.clone();
-            async move {
-                let mut table_names = HashSet::new();
-                for (op_table_name, _) in &operations {
-                    table_names.insert(op_table_name.clone());
-                }
-
-                if table_names.is_empty() {
-                    return Ok(CommandResponse::Commit);
-                }
-
-                let mut db = db.write().await;
-
-                // create object stores if they do not exist
-                let new_table_names: Vec<String> = table_names
-                    .difference(&db.object_store_names().into_iter().collect())
-                    .cloned()
-                    .collect();
-
-                if !new_table_names.is_empty() {
-                    db.close();
-
-                    let current = version.load(std::sync::atomic::Ordering::SeqCst);
-                    let new_version = current
-                        .checked_add(1)
-                        .ok_or_else(|| io::Error::other("IndexedDB version overflow"))?;
-                    version.store(new_version, std::sync::atomic::Ordering::SeqCst);
-
-                    *db = Factory::get()
-                        .map_err(indexed_db_error_to_io_error)?
-                        .open::<Infallible>(
-                            &name,
-                            new_version,
-                            move |evt: VersionChangeEvent<Infallible>| async move {
-                                for table_name in new_table_names {
-                                    evt.build_object_store(&table_name).create()?;
-                                }
-                                Ok(())
-                            },
-                        )
-                        .await
-                        .map_err(indexed_db_error_to_io_error)?
-                        .into_manual_close();
-                    db.close_on_version_change();
-                }
-
-                let deleted_tables = Rc::new(RefCell::new(HashSet::new()));
-                let deleted_tables_clone = Rc::clone(&deleted_tables);
-                let res = match db
-                    .transaction(
-                        &table_names
-                            .iter()
-                            .map(|s| s.as_str())
-                            .collect::<Vec<&str>>(),
-                    )
-                    .rw()
-                    .run::<_, Infallible>(move |tx: Transaction<Infallible>| async move {
-                        // cache opened tables
-                        let mut tables = HashMap::<String, Rc<ObjectStore<Infallible>>>::new();
-
-                        // perform all queued operations
-                        for (op_table_name, op) in operations {
-                            let table = if let Some(t) = tables.get(&op_table_name) {
-                                t.clone()
-                            } else {
-                                let t = Rc::new(tx.object_store(&op_table_name)?);
-                                tables.insert(op_table_name.clone(), Rc::clone(&t));
-                                t
-                            };
-
-                            if let Some(table_update) = op(table).await? {
-                                match table_update {
-                                    TableUpdate::Created(name) => {
-                                        deleted_tables_clone.borrow_mut().remove(&name);
-                                    }
-                                    TableUpdate::Deleted(name) => {
-                                        deleted_tables_clone.borrow_mut().insert(name);
-                                    }
-                                }
-                            }
-                        }
-
-                        Ok::<_, indexed_db::Error<Infallible>>(())
-                    })
-                    .await
-                    .map_err(indexed_db_error_to_io_error)
-                {
-                    Ok(()) => Ok(CommandResponse::Commit),
-                    Err(e) => Err(e),
-                };
-
-                // The tables were emptied in the transaction above, so their
-                // stores go only if it succeeded.
-                if res.is_ok() && !deleted_tables.borrow().is_empty() {
-                    db.close();
-
-                    let current = version.load(std::sync::atomic::Ordering::SeqCst);
-                    let new_version = current
-                        .checked_add(1)
-                        .ok_or_else(|| io::Error::other("IndexedDB version overflow"))?;
-                    version.store(new_version, std::sync::atomic::Ordering::SeqCst);
-
-                    *db = Factory::get()
-                        .map_err(indexed_db_error_to_io_error)?
-                        .open::<Infallible>(
-                            &name,
-                            new_version,
-                            move |evt: VersionChangeEvent<Infallible>| async move {
-                                for table_name in deleted_tables.borrow().iter() {
-                                    evt.delete_object_store(table_name)?;
-                                }
-                                Ok(())
-                            },
-                        )
-                        .await
-                        .map_err(indexed_db_error_to_io_error)?
-                        .into_manual_close();
-                    db.close_on_version_change();
-                }
-
-                res
-            }
-            .boxed_local()
-        };
-
-        let (response_sender, response_receiver) = oneshot::channel();
-        self.command_request_sender
-            .unbounded_send((Box::new(commit_closure), response_sender))
-            .map_err(|_| io::Error::other("Failed to send command request"))?;
-
-        let response = response_receiver
-            .await
-            .map_err(|_| io::Error::other("Failed to receive command response"))?;
-
-        if let CommandResponse::Commit = response {
-            return Ok(());
-        }
-        if let CommandResponse::Error(e) = response {
-            return Err(e);
-        }
-
-        Err(io::Error::other("Unexpected response type"))
+        self.commit_held_to(Vec::new()).await
     }
 
     async fn abort(self) -> io::Result<()> {
@@ -882,6 +1084,7 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
 
     async fn batch_commit(mut self, ops: Vec<crate::transactional::WriteOp>) -> io::Result<()> {
         use crate::transactional::WriteOp;
+        let mut requirements = Vec::new();
         for op in ops {
             match op {
                 WriteOp::Insert {
@@ -935,9 +1138,19 @@ impl<'a> AsyncKVWriteTransaction<'a> for WriteTransaction {
                 WriteOp::Clear => {
                     self.clear().await?;
                 }
+                WriteOp::Require {
+                    table_name,
+                    key,
+                    value,
+                } => requirements.push(Requirement {
+                    at: self.operations.len(),
+                    table_name,
+                    key,
+                    value,
+                }),
             }
         }
-        self.commit().await
+        self.commit_held_to(requirements).await
     }
 }
 
@@ -959,6 +1172,7 @@ impl AsyncTransactionalKVDB for IndexedDB {
             version: self.version.clone(),
             command_request_sender: self.command_request_sender.clone(),
             operations: Vec::new(),
+            deletes_tables: false,
         })
     }
 

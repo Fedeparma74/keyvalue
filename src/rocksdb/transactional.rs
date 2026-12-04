@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rust_rocksdb::{Direction, IteratorMode, Options, SnapshotWithThreadMode, WriteBatch};
 
-use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB};
+use crate::{KVReadTransaction, KVWriteTransaction, TransactionalKVDB, WriteOp};
 
 use super::{
     DEFAULT_CF, Rocks, RocksDB, collect_rocks_range, collect_rocks_range_keys, rocks_iterator_mode,
+    write_alone, write_beside,
 };
 
 // ---------------------------------------------------------------------------
@@ -68,6 +69,8 @@ pub struct WriteTransaction {
     tx_recreated_tables: HashSet<String>,
     path: String,
     opts: Arc<Options>,
+    /// The database's gate for writes.
+    write_gate: Arc<RwLock<()>>,
 }
 
 impl Drop for WriteTransaction {
@@ -575,7 +578,107 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
         Ok(())
     }
 
-    fn commit(mut self) -> Result<(), io::Error> {
+    fn commit(self) -> Result<(), io::Error> {
+        let gate = Arc::clone(&self.write_gate);
+        let _writing = write_beside(&gate);
+        self.apply()
+    }
+
+    fn abort(self) -> Result<(), io::Error> {
+        Ok(())
+    }
+
+    fn batch_commit(self, ops: Vec<WriteOp>) -> Result<(), io::Error> {
+        let gate = Arc::clone(&self.write_gate);
+        if ops.iter().any(|op| matches!(op, WriteOp::Require { .. })) {
+            // No other write runs from the first requirement's read to the
+            // batch's last write: the requirements are read in the database
+            // the batch is written to.
+            let _alone = write_alone(&gate);
+            self.apply_batch(ops)
+        } else {
+            let _writing = write_beside(&gate);
+            self.apply_batch(ops)
+        }
+    }
+}
+
+impl WriteTransaction {
+    /// `key` of `table` as committing this transaction now would leave it:
+    /// its own writes over the database as it is, not as its snapshot holds
+    /// it.
+    fn committed_value(&self, table: &str, key: &str) -> Result<Option<Vec<u8>>, io::Error> {
+        if table == DEFAULT_CF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot use default column family as table",
+            ));
+        }
+        if let Some(value) = self.pending.get(table).and_then(|map| map.get(key)) {
+            return Ok(value.clone());
+        }
+        if self.tx_deleted_tables.contains(table) || self.tx_recreated_tables.contains(table) {
+            return Ok(None);
+        }
+        match self.db.cf_handle(table) {
+            Some(cf) => self
+                .db
+                .get_cf(&cf, key.as_bytes())
+                .map_err(io::Error::other),
+            None => Ok(None),
+        }
+    }
+
+    /// Applies `ops` to this transaction and commits it, unless one of them
+    /// is a requirement that does not hold.
+    fn apply_batch(mut self, ops: Vec<WriteOp>) -> Result<(), io::Error> {
+        for op in ops {
+            match op {
+                WriteOp::Insert {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    if self.tx_deleted_tables.remove(&table_name) {
+                        self.tx_recreated_tables.insert(table_name.clone());
+                    }
+                    self.pending
+                        .entry(table_name)
+                        .or_default()
+                        .insert(key, Some(value));
+                }
+                WriteOp::Remove { table_name, key } => {
+                    if !self.tx_deleted_tables.contains(&table_name) {
+                        self.pending
+                            .entry(table_name)
+                            .or_default()
+                            .insert(key, None);
+                    }
+                }
+                WriteOp::DeleteTable { table_name } => {
+                    self.tx_recreated_tables.remove(&table_name);
+                    self.delete_table(&table_name)?;
+                }
+                WriteOp::Clear => {
+                    self.tx_recreated_tables.clear();
+                    self.clear()?;
+                }
+                WriteOp::Require {
+                    table_name,
+                    key,
+                    value,
+                } => {
+                    if self.committed_value(&table_name, &key)? != value {
+                        return Err(crate::RequirementFailed { table_name, key }.into_error());
+                    }
+                }
+            }
+        }
+        self.apply()
+    }
+
+    /// Writes this transaction's changes to the database.
+    fn apply(mut self) -> Result<(), io::Error> {
         let db = &*self.db;
         let mut batch = WriteBatch::default();
 
@@ -618,51 +721,6 @@ impl<'a> KVWriteTransaction<'a> for WriteTransaction {
 
         Ok(())
     }
-
-    fn abort(self) -> Result<(), io::Error> {
-        Ok(())
-    }
-
-    fn batch_commit(
-        mut self,
-        ops: Vec<super::super::transactional::WriteOp>,
-    ) -> Result<(), io::Error> {
-        use super::super::transactional::WriteOp;
-        for op in ops {
-            match op {
-                WriteOp::Insert {
-                    table_name,
-                    key,
-                    value,
-                } => {
-                    if self.tx_deleted_tables.remove(&table_name) {
-                        self.tx_recreated_tables.insert(table_name.clone());
-                    }
-                    self.pending
-                        .entry(table_name)
-                        .or_default()
-                        .insert(key, Some(value));
-                }
-                WriteOp::Remove { table_name, key } => {
-                    if !self.tx_deleted_tables.contains(&table_name) {
-                        self.pending
-                            .entry(table_name)
-                            .or_default()
-                            .insert(key, None);
-                    }
-                }
-                WriteOp::DeleteTable { table_name } => {
-                    self.tx_recreated_tables.remove(&table_name);
-                    self.delete_table(&table_name)?;
-                }
-                WriteOp::Clear => {
-                    self.tx_recreated_tables.clear();
-                    self.clear()?;
-                }
-            }
-        }
-        self.commit()
-    }
 }
 
 impl TransactionalKVDB for RocksDB {
@@ -691,6 +749,7 @@ impl TransactionalKVDB for RocksDB {
             tx_recreated_tables: HashSet::new(),
             path: self.path.clone(),
             opts: self.opts.clone(),
+            write_gate: Arc::clone(&self.write_gate),
         })
     }
 

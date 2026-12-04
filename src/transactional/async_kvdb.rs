@@ -237,6 +237,10 @@ pub trait AsyncKVWriteTransaction<'a>: AsyncKVReadTransaction<'a> {
                 WriteOp::Clear => {
                     self.clear().await?;
                 }
+                // Read here, a requirement would not be read in the step
+                // that commits: the batch is refused, and nothing of it is
+                // committed.
+                WriteOp::Require { .. } => return Err(super::requirement_unsupported()),
             }
         }
         self.commit().await

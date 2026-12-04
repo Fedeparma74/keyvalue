@@ -236,6 +236,213 @@ mod tests {
         common::test_async_batch_commit(&db).await;
     }
 
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_batch_commit_require_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "in-memory"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_batch_commit_require_reads_at_commit_in_memory() {
+        let db = keyvalue::in_memory::InMemoryDB::new();
+        common::test_async_batch_commit_require_reads_at_commit(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_batch_commit_require_indexed_db() {
+        let name = "test_async_batch_commit_require_indexed_db_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_batch_commit_require(&db).await;
+    }
+
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_batch_commit_require_reads_at_commit_indexed_db() {
+        let name = "test_async_batch_commit_require_reads_at_commit_indexed_db_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        common::test_async_batch_commit_require_reads_at_commit(&db).await;
+    }
+
+    /// Two connections to one database: the second changes a key the first
+    /// has read, and the first's next batch, held to the value it read,
+    /// applies nothing, not even the table it would have created.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_requirement_after_another_connection_wrote() {
+        use keyvalue::{AsyncKVReadTransaction, AsyncKVWriteTransaction, AsyncKeyValueDB};
+
+        let name = "test_async_indexed_db_requirement_after_another_connection_wrote_db";
+        let first = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        let second = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&first, "flags", "k", b"1")
+            .await
+            .unwrap();
+
+        let read = AsyncKeyValueDB::get(&first, "flags", "k").await.unwrap();
+        AsyncKeyValueDB::insert(&second, "flags", "k", b"2")
+            .await
+            .unwrap();
+        let write = keyvalue::AsyncTransactionalKVDB::begin_write(&first)
+            .await
+            .unwrap();
+        let error = within(write.batch_commit(vec![
+            common::require_op("flags", "k", read.as_deref()),
+            common::insert_op("flags", "k", b"3"),
+            common::insert_op("data", "a", b"a"),
+        ]))
+        .await
+        .expect("the batch waited")
+        .unwrap_err();
+        common::assert_requirement_failed(&error, "flags", "k");
+
+        assert_eq!(
+            AsyncKeyValueDB::get(&second, "flags", "k").await.unwrap(),
+            Some(b"2".to_vec())
+        );
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "flags", "k").await.unwrap(),
+            Some(b"2".to_vec())
+        );
+        let read = keyvalue::AsyncTransactionalKVDB::begin_read(&second)
+            .await
+            .unwrap();
+        assert_eq!(read.table_names().await.unwrap(), vec!["flags".to_string()]);
+        drop(read);
+
+        // Held to the value the second connection wrote, it applies.
+        let write = keyvalue::AsyncTransactionalKVDB::begin_write(&first)
+            .await
+            .unwrap();
+        within(write.batch_commit(vec![
+            common::require_op("flags", "k", Some(b"2")),
+            common::insert_op("flags", "k", b"3"),
+            common::insert_op("data", "a", b"a"),
+        ]))
+        .await
+        .expect("the batch waited")
+        .unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&second, "data", "a").await.unwrap(),
+            Some(b"a".to_vec())
+        );
+        AsyncKeyValueDB::clear(&second).await.unwrap();
+    }
+
+    /// Two connections to one database send a batch each at once, both held
+    /// to the same value of a key that each replaces: one applies, and the
+    /// other, finding the value the first wrote, applies nothing.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_requirements_racing_on_two_connections() {
+        use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
+
+        let name = "test_async_indexed_db_requirements_racing_on_two_connections_db";
+        let first = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        let second = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&first, "flags", "k", b"0")
+            .await
+            .unwrap();
+        AsyncKeyValueDB::insert(&first, "data", "start", b"")
+            .await
+            .unwrap();
+
+        let batch = |value: &'static [u8]| {
+            vec![
+                common::require_op("flags", "k", Some(b"0")),
+                common::insert_op("flags", "k", value),
+                common::insert_op("data", core::str::from_utf8(value).unwrap(), value),
+            ]
+        };
+        let first_write = AsyncTransactionalKVDB::begin_write(&first).await.unwrap();
+        let second_write = AsyncTransactionalKVDB::begin_write(&second).await.unwrap();
+        let (first_result, second_result) = within(futures::future::join(
+            first_write.batch_commit(batch(b"1")),
+            second_write.batch_commit(batch(b"2")),
+        ))
+        .await
+        .expect("the batches waited");
+
+        let (applied, refused, error) = match (first_result, second_result) {
+            (Ok(()), Err(error)) => (b"1", b"2", error),
+            (Err(error), Ok(())) => (b"2", b"1", error),
+            results => panic!("not one batch applied and one refused: {results:?}"),
+        };
+        common::assert_requirement_failed(&error, "flags", "k");
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "flags", "k").await.unwrap(),
+            Some(applied.to_vec())
+        );
+        let refused_key = core::str::from_utf8(refused).unwrap();
+        let applied_key = core::str::from_utf8(applied).unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&second, "data", applied_key)
+                .await
+                .unwrap(),
+            Some(applied.to_vec())
+        );
+        assert_eq!(
+            AsyncKeyValueDB::get(&second, "data", refused_key)
+                .await
+                .unwrap(),
+            None
+        );
+        AsyncKeyValueDB::clear(&first).await.unwrap();
+    }
+
+    /// A connection behind the database, which another connection has since
+    /// changed: its batch, held to a requirement and creating a table, is
+    /// applied, one version change behind and two.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_requirement_on_a_connection_behind() {
+        use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
+
+        let name = "test_async_indexed_db_requirement_on_a_connection_behind_db";
+        let first = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        let second = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+
+        // One version change behind: the table the first connection creates.
+        AsyncKeyValueDB::insert(&first, "flags", "k", b"1")
+            .await
+            .unwrap();
+        let write = AsyncTransactionalKVDB::begin_write(&second).await.unwrap();
+        within(write.batch_commit(vec![
+            common::require_op("flags", "k", Some(b"1")),
+            common::insert_op("data", "a", b"a"),
+        ]))
+        .await
+        .expect("the batch waited")
+        .unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "data", "a").await.unwrap(),
+            Some(b"a".to_vec())
+        );
+
+        // Two version changes behind.
+        AsyncKeyValueDB::insert(&first, "one", "x", b"1")
+            .await
+            .unwrap();
+        AsyncKeyValueDB::insert(&first, "two", "x", b"2")
+            .await
+            .unwrap();
+        let write = AsyncTransactionalKVDB::begin_write(&second).await.unwrap();
+        within(write.batch_commit(vec![
+            common::require_op("flags", "k", Some(b"1")),
+            common::insert_op("three", "x", b"3"),
+        ]))
+        .await
+        .expect("the batch waited")
+        .unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&first, "three", "x").await.unwrap(),
+            Some(b"3".to_vec())
+        );
+        AsyncKeyValueDB::clear(&first).await.unwrap();
+    }
+
     #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
     #[wasm_bindgen_test::wasm_bindgen_test]
     async fn test_async_indexed_db_reopens_a_lost_connection() {

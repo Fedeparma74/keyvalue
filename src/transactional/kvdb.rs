@@ -229,6 +229,10 @@ pub trait KVWriteTransaction<'a>: KVReadTransaction<'a> {
                 WriteOp::Clear => {
                     self.clear()?;
                 }
+                // Read here, a requirement would not be read in the step
+                // that commits: the batch is refused, and nothing of it is
+                // committed.
+                WriteOp::Require { .. } => return Err(super::requirement_unsupported()),
             }
         }
         self.commit()
