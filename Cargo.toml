@@ -51,7 +51,6 @@ getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 gloo-timers = { version = "0.4", features = ["futures"], optional = true }
 web-time = { version = "1", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
-wasmt = { git = "https://github.com/Fedeparma74/wasmt", version = "0.1", optional = true }
 
 [features]
 default = ["std", "async"]
@@ -90,9 +89,11 @@ local-storage = ["std", "dep:gloo-storage"]
 indexed-db = [
     "std",
     "async",
+    "futures/std",
+    "futures/async-await",
     "dep:indexed-db",
     "dep:js-sys",
-    "dep:wasmt",
+    "dep:wasm-bindgen-futures",
     "dep:tokio",
 ]
 

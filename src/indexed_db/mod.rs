@@ -3,9 +3,9 @@
 //!
 //! IndexedDB is a transactional, object-oriented database built into every
 //! modern browser.  This module wraps it behind a command-channel pattern:
-//! a background task (spawned via [`wasmt`]) owns the database connection and
-//! processes requests sequentially, making the API safe to use from any async
-//! context.
+//! a background task, on the thread that opens the database, owns the
+//! database connection and processes requests sequentially, making the API
+//! safe to use from any async context.
 //!
 //! Tables are mapped to IndexedDB *object stores*.  Because object stores
 //! can only be created/deleted during a *version change* event, table
@@ -16,16 +16,24 @@
 //! ## Feature flags
 //!
 //! * `indexed-db` — Enables this module and pulls in the `indexed-db`,
-//!   `js-sys` and `wasmt` crates.
+//!   `js-sys` and `wasm-bindgen-futures` crates.
 //! * `transactional` — Adds [`AsyncTransactionalKVDB`](crate::AsyncTransactionalKVDB)
 //!   support with read/write transaction types.
 //!
 //! ## Threading
 //!
-//! When the WASM binary is compiled with `target-feature = +atomics,
-//! +bulk-memory, +mutable-globals`, the background task runs on a Web Worker
-//! of its own via [`wasmt::task::spawn_pinned`], which builds it there;
-//! otherwise [`wasmt::task::spawn_local`] is used.
+//! The background task runs on the thread that opens the database, on that
+//! thread's event loop: opening a database starts no thread. The handles are
+//! `Send` and `Sync`, so other threads may use the database too, and their
+//! commands run on the thread that opened it. That thread must keep its event
+//! loop running while the database is open:
+//!
+//! * it must not block waiting on the database, for example in
+//!   `futures::executor::block_on`, as the task could not run;
+//! * the database must be closed, with [`IndexedDBCloser::close`], before the
+//!   thread ends: a Web Worker that ends stops its pending tasks where they
+//!   are, without dropping them, so the task would not close its connection
+//!   or free what it holds.
 
 use core::{convert::Infallible, pin::Pin};
 use std::{
@@ -350,9 +358,11 @@ impl Drop for IndexedDB {
 /// Closes an [`IndexedDB`]'s connection and ends the task that holds it, from
 /// wherever the handle is.
 ///
-/// For the owner of a handle that is not dropped where it lives: a handle held
-/// by a Web Worker that ends without running destructors leaves its task and
-/// its connection open until the page closes.
+/// For the thread that opened the database, which closes it before it ends
+/// (see [Threading](crate::indexed_db#threading)), and for the owner of a
+/// handle that is not dropped where it lives: a handle held by a Web Worker
+/// that ends without running destructors leaves its task and its connection
+/// open until the page closes.
 #[derive(Clone)]
 pub struct IndexedDBCloser {
     /// A close asked for: with whom to tell once the task has ended, or no one.
@@ -378,6 +388,9 @@ impl IndexedDBCloser {
 }
 
 impl IndexedDB {
+    /// Opens the database `db_name` at its latest version. The task that holds
+    /// its connection runs on the current thread: see
+    /// [Threading](crate::indexed_db#threading).
     pub async fn open(db_name: &str) -> io::Result<Self> {
         let (init_res_sender, init_res_receiver) =
             futures::channel::oneshot::channel::<io::Result<u32>>();
@@ -392,9 +405,7 @@ impl IndexedDB {
         let version = Arc::new(AtomicU32::new(0));
         let task_version = version.clone();
         let db_name_clone = db_name.to_string();
-        // Builds the task where it runs: it holds the connection, which stays
-        // on the thread that opened it.
-        let idb_task = move || async move {
+        let idb_task = async move {
             let db_factory = match Factory::get() {
                 Ok(factory) => factory,
                 Err(e) => {
@@ -449,19 +460,7 @@ impl IndexedDB {
             }
         };
 
-        #[cfg(all(
-            target_feature = "atomics",
-            target_feature = "bulk-memory",
-            target_feature = "mutable-globals"
-        ))]
-        wasmt::task::spawn_pinned(idb_task);
-
-        #[cfg(not(all(
-            target_feature = "atomics",
-            target_feature = "bulk-memory",
-            target_feature = "mutable-globals"
-        )))]
-        wasmt::task::spawn_local(idb_task());
+        wasm_bindgen_futures::spawn_local(idb_task);
 
         let db_version = init_res_receiver
             .await

@@ -477,7 +477,7 @@ mod tests {
         wasmt::task::spawn_pinned(|| async move {
             let name = "test_async_indexed_db_in_worker_db";
             let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
-            futures::executor::block_on(common::test_async_db(&db));
+            common::test_async_db(&db).await;
             common::persist_test_data_async(Box::new(db)).await;
             let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
             common::check_test_data_async(&db).await;
@@ -494,10 +494,70 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            db.closer().close().await;
         })
         .join()
         .await
         .unwrap();
+    }
+
+    #[cfg(all(feature = "async", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_opens_without_a_worker() {
+        use keyvalue::AsyncKeyValueDB;
+
+        let spawned = wasmt::stats::workers().spawned;
+        let name = "test_async_indexed_db_opens_without_a_worker_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&db, "table", "a", b"1")
+            .await
+            .unwrap();
+        assert_eq!(wasmt::stats::workers().spawned, spawned);
+        AsyncKeyValueDB::clear(&db).await.unwrap();
+        db.closer().close().await;
+    }
+
+    #[cfg(all(
+        feature = "async",
+        feature = "indexed-db",
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_opened_in_a_worker_serves_other_threads() {
+        use keyvalue::AsyncKeyValueDB;
+
+        let (db_sender, db_receiver) = futures::channel::oneshot::channel();
+        let (done_sender, done_receiver) = futures::channel::oneshot::channel::<()>();
+        let worker = wasmt::task::spawn_pinned(move || async move {
+            let name = "test_async_indexed_db_opened_in_a_worker_serves_other_threads_db";
+            let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+            db_sender.send(db).ok();
+            // The worker, and the database's task with it, runs until told.
+            done_receiver.await.ok();
+        });
+        let spawned = wasmt::stats::workers().spawned;
+        let db = db_receiver.await.unwrap();
+        // Opening the database spawned no worker.
+        assert_eq!(wasmt::stats::workers().spawned, spawned);
+
+        // This thread uses the database and closes it.
+        common::test_async_db(&db).await;
+        db.closer().close().await;
+        assert!(AsyncKeyValueDB::get(&db, "table", "a").await.is_err());
+
+        done_sender.send(()).unwrap();
+        worker.join().await.unwrap();
+    }
+
+    #[cfg(all(feature = "async", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn test_indexed_db_handles_go_to_other_threads() {
+        fn send_and_sync<T: Send + Sync>() {}
+
+        send_and_sync::<keyvalue::indexed_db::IndexedDB>();
+        send_and_sync::<keyvalue::indexed_db::IndexedDBCloser>();
     }
 
     #[cfg(feature = "in-memory")]
