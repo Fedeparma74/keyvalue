@@ -23,9 +23,9 @@
 //! ## Threading
 //!
 //! When the WASM binary is compiled with `target-feature = +atomics,
-//! +bulk-memory, +mutable-globals`, the background task is spawned on a
-//! Web Worker via [`wasmt::task::spawn`]; otherwise [`wasmt::task::spawn_local`]
-//! is used.
+//! +bulk-memory, +mutable-globals`, the background task runs on a Web Worker
+//! of its own via [`wasmt::task::spawn_pinned`], which builds it there;
+//! otherwise [`wasmt::task::spawn_local`] is used.
 
 use core::{convert::Infallible, pin::Pin};
 use std::{
@@ -392,7 +392,9 @@ impl IndexedDB {
         let version = Arc::new(AtomicU32::new(0));
         let task_version = version.clone();
         let db_name_clone = db_name.to_string();
-        let idb_task = async move {
+        // Builds the task where it runs: it holds the connection, which stays
+        // on the thread that opened it.
+        let idb_task = move || async move {
             let db_factory = match Factory::get() {
                 Ok(factory) => factory,
                 Err(e) => {
@@ -452,14 +454,14 @@ impl IndexedDB {
             target_feature = "bulk-memory",
             target_feature = "mutable-globals"
         ))]
-        wasmt::task::spawn(idb_task);
+        wasmt::task::spawn_pinned(idb_task);
 
         #[cfg(not(all(
             target_feature = "atomics",
             target_feature = "bulk-memory",
             target_feature = "mutable-globals"
         )))]
-        wasmt::task::spawn_local(idb_task);
+        wasmt::task::spawn_local(idb_task());
 
         let db_version = init_res_receiver
             .await
