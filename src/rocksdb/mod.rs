@@ -696,6 +696,10 @@ impl RocksDBConfig {
 /// Each table corresponds to a RocksDB column family. The database is opened
 /// with configurable compression, compaction parallelism, and write buffers.
 /// The handle is wrapped in an `Arc` for cheap cloning.
+///
+/// A transaction's batch held to a requirement (`WriteOp::Require`) holds
+/// every other write of the database back while it commits, so that no write
+/// comes between the requirement's read and the batch's writes.
 #[derive(Clone)]
 pub struct RocksDB {
     inner: Arc<RwLock<Option<Arc<Rocks>>>>,

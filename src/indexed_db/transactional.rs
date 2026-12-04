@@ -58,6 +58,11 @@ pub struct ReadTransaction {
 /// Reads replay pending writes first (inside an aborted rw-transaction) to
 /// provide read-your-own-write semantics, on a table whose store does not
 /// exist yet too: the store is created for the read and deleted after it.
+///
+/// A batch held to a [`WriteOp::Require`](crate::WriteOp::Require) that
+/// creates or deletes a table is replayed in a single version change instead,
+/// which reads its requirements too: if one does not hold, no part of the
+/// batch is applied, its tables included.
 pub struct WriteTransaction {
     name: String,
     version: Arc<AtomicU32>,

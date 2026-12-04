@@ -213,8 +213,19 @@ pub trait AsyncKVWriteTransaction<'a>: AsyncKVReadTransaction<'a> {
 
     /// Applies a batch of [`WriteOp`]s and commits in a single step.
     ///
+    /// The operations apply in their order. A [`WriteOp::Require`] reads its
+    /// key as the transaction holds it at that point, with the transaction's
+    /// own writes and the batch's operations before it applied, over the
+    /// database as it is when the batch commits. If a requirement does not
+    /// hold, nothing is committed, the transaction's own writes included, and
+    /// the error's source is the [`RequirementFailed`](super::RequirementFailed)
+    /// of the first in the batch that does not hold.
+    ///
     /// The default implementation applies each operation individually and then
-    /// calls [`commit`](Self::commit).
+    /// calls [`commit`](Self::commit). It cannot read a requirement in the step
+    /// that commits, so it refuses a batch that holds one with an
+    /// [`ErrorKind::Unsupported`](io::ErrorKind::Unsupported) error, and
+    /// commits nothing.
     async fn batch_commit(mut self, ops: Vec<WriteOp>) -> Result<(), io::Error>
     where
         Self: Sized,

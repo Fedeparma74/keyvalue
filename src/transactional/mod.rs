@@ -20,6 +20,9 @@ use crate::io;
 /// Used with [`AsyncKVWriteTransaction::batch_commit`] to batch multiple
 /// operations into a single atomic unit, avoiding per-operation overhead (e.g.
 /// individual `spawn_blocking` calls on tokio-backed backends).
+///
+/// A [`WriteOp::Require`] writes nothing: it holds the batch to the value of a
+/// key.
 #[derive(Debug, Clone)]
 pub enum WriteOp {
     /// Insert a key-value pair into a table.
@@ -48,7 +51,9 @@ pub enum WriteOp {
 /// The source of the error of a batch whose [`WriteOp::Require`] did not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequirementFailed {
+    /// The table of the key the requirement read.
     pub table_name: String,
+    /// The key the requirement read.
     pub key: String,
 }
 
@@ -62,7 +67,11 @@ impl RequirementFailed {
 
 impl core::fmt::Display for RequirementFailed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(self, f)
+        write!(
+            f,
+            "requirement on key {:?} of table {:?} did not hold",
+            self.key, self.table_name
+        )
     }
 }
 
@@ -76,7 +85,7 @@ struct BatchNotApplied(RequirementFailed);
 
 impl core::fmt::Display for BatchNotApplied {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(self, f)
+        f.write_str("batch not applied: a requirement did not hold")
     }
 }
 
@@ -90,5 +99,8 @@ impl std::error::Error for BatchNotApplied {
 /// The error of a batch holding a [`WriteOp::Require`], from a transaction
 /// that cannot read a requirement in the step that commits.
 pub(crate) fn requirement_unsupported() -> io::Error {
-    io::Error::from(io::ErrorKind::Unsupported)
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this transaction cannot hold a batch to a requirement",
+    )
 }
