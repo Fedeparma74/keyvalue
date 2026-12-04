@@ -443,6 +443,137 @@ mod tests {
         AsyncKeyValueDB::clear(&first).await.unwrap();
     }
 
+    /// An open dropped part-way, once it has handed the database to its
+    /// task: the task ends without a panic, and the database opens again on
+    /// the same thread and takes a batch.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_open_dropped_part_way() {
+        use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
+
+        let name = "test_async_indexed_db_open_dropped_part_way_db";
+        let panics_before = panics();
+
+        // Dropped before its task has opened the database.
+        let mut open = Box::pin(keyvalue::indexed_db::IndexedDB::open(name));
+        assert!(futures::poll!(&mut open).is_pending());
+        drop(open);
+
+        let db = within(keyvalue::indexed_db::IndexedDB::open(name))
+            .await
+            .expect("the open waited")
+            .unwrap();
+        let write = AsyncTransactionalKVDB::begin_write(&db).await.unwrap();
+        within(write.batch_commit(vec![common::insert_op("table", "a", b"1")]))
+            .await
+            .expect("the batch waited")
+            .unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&db, "table", "a").await.unwrap(),
+            Some(b"1".to_vec())
+        );
+
+        // Dropped after its task has opened the database and answered, before
+        // the answer was taken: a later open of the database ends after it.
+        let mut open = Box::pin(keyvalue::indexed_db::IndexedDB::open(name));
+        assert!(futures::poll!(&mut open).is_pending());
+        let other = within(keyvalue::indexed_db::IndexedDB::open(name))
+            .await
+            .expect("the open waited")
+            .unwrap();
+        drop(open);
+
+        let write = AsyncTransactionalKVDB::begin_write(&other).await.unwrap();
+        within(write.batch_commit(vec![common::insert_op("other", "b", b"2")]))
+            .await
+            .expect("the batch waited")
+            .unwrap();
+        assert_eq!(
+            AsyncKeyValueDB::get(&db, "other", "b").await.unwrap(),
+            Some(b"2".to_vec())
+        );
+        assert_eq!(
+            AsyncKeyValueDB::get(&other, "table", "a").await.unwrap(),
+            Some(b"1".to_vec())
+        );
+        AsyncKeyValueDB::clear(&db).await.unwrap();
+        assert_eq!(panics(), panics_before, "a dropped open's task panicked");
+    }
+
+    /// An open dropped part-way on a worker: the worker goes on, and opens
+    /// the database again and takes a batch.
+    #[cfg(all(
+        feature = "async",
+        feature = "transactional",
+        feature = "indexed-db",
+        target_feature = "atomics",
+        target_feature = "bulk-memory",
+        target_feature = "mutable-globals"
+    ))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_open_dropped_part_way_in_worker() {
+        let worker = wasmt::task::spawn_pinned(|| async move {
+            use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
+
+            let name = "test_async_indexed_db_open_dropped_part_way_in_worker_db";
+            let mut open = Box::pin(keyvalue::indexed_db::IndexedDB::open(name));
+            assert!(futures::poll!(&mut open).is_pending());
+            drop(open);
+
+            let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+            let write = AsyncTransactionalKVDB::begin_write(&db).await.unwrap();
+            write
+                .batch_commit(vec![common::insert_op("table", "a", b"1")])
+                .await
+                .unwrap();
+            assert_eq!(
+                AsyncKeyValueDB::get(&db, "table", "a").await.unwrap(),
+                Some(b"1".to_vec())
+            );
+            AsyncKeyValueDB::clear(&db).await.unwrap();
+            db.closer().close().await;
+        });
+        within(worker.join())
+            .await
+            .expect("the worker went on")
+            .unwrap();
+    }
+
+    /// A batch commit dropped once it has handed its batch to the database's
+    /// task: the task applies the whole batch, and goes on.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_batch_commit_dropped_part_way() {
+        use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
+
+        let name = "test_async_indexed_db_batch_commit_dropped_part_way_db";
+        let db = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
+        AsyncKeyValueDB::insert(&db, "table", "a", b"1")
+            .await
+            .unwrap();
+
+        let write = AsyncTransactionalKVDB::begin_write(&db).await.unwrap();
+        let mut commit = write.batch_commit(vec![
+            common::insert_op("table", "a", b"2"),
+            common::insert_op("new", "b", b"3"),
+        ]);
+        assert!(futures::poll!(&mut commit).is_pending());
+        drop(commit);
+
+        assert_eq!(
+            within(AsyncKeyValueDB::get(&db, "table", "a"))
+                .await
+                .expect("the read waited")
+                .unwrap(),
+            Some(b"2".to_vec())
+        );
+        assert_eq!(
+            AsyncKeyValueDB::get(&db, "new", "b").await.unwrap(),
+            Some(b"3".to_vec())
+        );
+        AsyncKeyValueDB::clear(&db).await.unwrap();
+    }
+
     #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
     #[wasm_bindgen_test::wasm_bindgen_test]
     async fn test_async_indexed_db_reopens_a_lost_connection() {
@@ -524,6 +655,31 @@ mod tests {
             output = operation.fuse() => Some(output),
             _ = wasmt::time::sleep(core::time::Duration::from_secs(5)).fuse() => None,
         }
+    }
+
+    /// The panics on any thread so far, counted from the first call on, and
+    /// handled as before besides.
+    ///
+    /// A panic aborts on wasm, so a thread that has panicked, as one another
+    /// test failed on, stays panicking and cannot set the hook: called first
+    /// from such a thread, nothing is counted.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    fn panics() -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static PANICS: AtomicUsize = AtomicUsize::new(0);
+        static COUNTING: std::sync::Once = std::sync::Once::new();
+        COUNTING.call_once(|| {
+            if std::thread::panicking() {
+                return;
+            }
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                PANICS.fetch_add(1, Ordering::SeqCst);
+                previous(info);
+            }));
+        });
+        PANICS.load(Ordering::SeqCst)
     }
 
     #[cfg(all(feature = "async", feature = "indexed-db"))]

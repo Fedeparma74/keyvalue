@@ -456,6 +456,13 @@ impl IndexedDB {
                         // for, which tells whoever waits that the task ended.
                         return;
                     }
+                    // Every sender is gone and no close was asked for: the
+                    // open was dropped before it took the database, and no
+                    // handle to it was made.
+                    complete => {
+                        db.read().await.close();
+                        return;
+                    }
                 }
             }
         };
