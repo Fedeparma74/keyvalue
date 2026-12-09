@@ -1650,31 +1650,47 @@ mod tests {
         common::test_async_batch_commit_require_reads_at_commit(&db).await;
     }
 
-    /// A requirement on RocksDB holds against the writes made outside
-    /// transactions too. One thread writes the key a value of its own with a
-    /// plain insert, each time a batch has replaced its last one; the others
-    /// replace the key with batches held to the value they read. A plain
-    /// insert that landed between a batch's requirement and its write would
-    /// be replaced by a batch held to another value: so each value of the
-    /// thread's must be one a batch that replaced it was held to.
+    /// How the other writer of [`batch_commit_require_rocksdb_against`]
+    /// writes the key.
     #[cfg(all(feature = "transactional", feature = "rocksdb"))]
-    #[test]
-    fn test_batch_commit_require_rocksdb_against_plain_writes() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OtherWrite {
+        /// A plain insert.
+        Insert,
+        /// A plain remove, then a plain insert.
+        RemoveThenInsert,
+        /// A write transaction's insert, then its commit.
+        Commit,
+        /// A batch without a requirement.
+        Batch,
+    }
+
+    /// A requirement on RocksDB holds against every other way of writing.
+    /// One thread writes the key a value of its own, as `write` says, each
+    /// time a batch has replaced its last one; the others replace the key
+    /// with batches held to the value they read. A write that landed between
+    /// a batch's requirement and its write would be replaced by a batch held
+    /// to another value: so each value of the thread's must be one a batch
+    /// that replaced it was held to. A remove that landed there would leave
+    /// the batch's value after it, where no batch held to a value can write.
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    fn batch_commit_require_rocksdb_against(write: OtherWrite) {
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
 
         use keyvalue::{KVWriteTransaction, KeyValueDB, TransactionalKVDB};
 
         const BATCH_THREADS: usize = 4;
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("require_rocks_plain");
+        let path = temp_dir.path().join("require_rocks_other_writes");
         let db = keyvalue::rocksdb::RocksDB::open(&path).unwrap();
         let get = || KeyValueDB::get(&db, "flags", "k").unwrap();
         KeyValueDB::insert(&db, "flags", "k", b"start").unwrap();
 
         let held_by_applied_batches = Mutex::new(Vec::new());
-        let plain_values = Mutex::new(Vec::new());
+        let other_values = Mutex::new(Vec::new());
         let batch_threads_done = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for thread in 0..BATCH_THREADS {
@@ -1683,7 +1699,12 @@ mod tests {
                     (&held_by_applied_batches, &batch_threads_done);
                 scope.spawn(move || {
                     for i in 0..100 {
-                        let held = get().unwrap();
+                        // The key is absent only between a remove and the
+                        // insert after it.
+                        let Some(held) = get() else {
+                            std::thread::yield_now();
+                            continue;
+                        };
                         let value = format!("batch {thread} {i}").into_bytes();
                         let result = db.begin_write().unwrap().batch_commit(vec![
                             common::require_op("flags", "k", Some(&held)),
@@ -1702,14 +1723,41 @@ mod tests {
                 let mut last = None;
                 let mut i = 0;
                 while batch_threads_done.load(Ordering::SeqCst) < BATCH_THREADS {
-                    if get() == last {
+                    let current = get();
+                    if current.is_none() || current == last {
                         std::thread::yield_now();
                         continue;
                     }
-                    let value = format!("plain {i}").into_bytes();
+                    let value = format!("{write:?} {i}").into_bytes();
                     i += 1;
-                    KeyValueDB::insert(&db, "flags", "k", &value).unwrap();
-                    plain_values.lock().unwrap().push(value.clone());
+                    match write {
+                        OtherWrite::Insert => {
+                            KeyValueDB::insert(&db, "flags", "k", &value).unwrap();
+                        }
+                        OtherWrite::RemoveThenInsert => {
+                            KeyValueDB::remove(&db, "flags", "k").unwrap();
+                            // Time for a batch the remove overtook to write.
+                            std::thread::sleep(Duration::from_millis(1));
+                            assert_eq!(
+                                get().map(|value| String::from_utf8_lossy(&value).into_owned()),
+                                None,
+                                "a batch wrote the key after it was removed"
+                            );
+                            KeyValueDB::insert(&db, "flags", "k", &value).unwrap();
+                        }
+                        OtherWrite::Commit => {
+                            let mut transaction = db.begin_write().unwrap();
+                            transaction.insert("flags", "k", &value).unwrap();
+                            transaction.commit().unwrap();
+                        }
+                        OtherWrite::Batch => {
+                            db.begin_write()
+                                .unwrap()
+                                .batch_commit(vec![common::insert_op("flags", "k", &value)])
+                                .unwrap();
+                        }
+                    }
+                    other_values.lock().unwrap().push(value.clone());
                     last = Some(value);
                 }
             });
@@ -1717,7 +1765,7 @@ mod tests {
 
         let held_by_applied_batches = held_by_applied_batches.into_inner().unwrap();
         let last = get();
-        for value in plain_values.into_inner().unwrap() {
+        for value in other_values.into_inner().unwrap() {
             if Some(&value) != last.as_ref() {
                 assert!(
                     held_by_applied_batches.contains(&value),
@@ -1726,6 +1774,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_rocksdb_against_plain_writes() {
+        batch_commit_require_rocksdb_against(OtherWrite::Insert);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_rocksdb_against_plain_removes() {
+        batch_commit_require_rocksdb_against(OtherWrite::RemoveThenInsert);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_rocksdb_against_commits() {
+        batch_commit_require_rocksdb_against(OtherWrite::Commit);
+    }
+
+    #[cfg(all(feature = "transactional", feature = "rocksdb"))]
+    #[test]
+    fn test_batch_commit_require_rocksdb_against_batches_without_requirements() {
+        batch_commit_require_rocksdb_against(OtherWrite::Batch);
     }
 
     // --- SqliteDB (async only): `BEGIN IMMEDIATE` excludes every other
