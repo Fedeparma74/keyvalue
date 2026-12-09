@@ -33,7 +33,9 @@
 //! * the database must be closed, with [`IndexedDBCloser::close`], before the
 //!   thread ends: a Web Worker that ends stops its pending tasks where they
 //!   are, without dropping them, so the task would not close its connection
-//!   or free what it holds.
+//!   or free what it holds;
+//! * a command sent from another thread after that thread has ended is never
+//!   answered: its future stays pending.
 
 use core::{convert::Infallible, pin::Pin};
 use std::{
