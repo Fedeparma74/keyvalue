@@ -331,15 +331,40 @@ mod tests {
         AsyncKeyValueDB::clear(&second).await.unwrap();
     }
 
-    /// Two connections to one database send a batch each at once, both held
-    /// to the same value of a key that each replaces: one applies, and the
-    /// other, finding the value the first wrote, applies nothing.
+    /// [`requirements_racing_on_two_connections`] with both connections up to
+    /// date: both batches start their read-write transactions at once.
     #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
     #[wasm_bindgen_test::wasm_bindgen_test]
-    async fn test_async_indexed_db_requirements_racing_on_two_connections() {
+    async fn test_async_indexed_db_requirements_racing_on_two_connections_up_to_date() {
+        requirements_racing_on_two_connections(
+            "test_async_indexed_db_requirements_racing_on_two_connections_up_to_date_db",
+            true,
+        )
+        .await;
+    }
+
+    /// [`requirements_racing_on_two_connections`] with the second connection
+    /// behind the tables the first one created: its batch reopens it first.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn test_async_indexed_db_requirements_racing_with_a_connection_behind() {
+        requirements_racing_on_two_connections(
+            "test_async_indexed_db_requirements_racing_with_a_connection_behind_db",
+            false,
+        )
+        .await;
+    }
+
+    /// Two connections to one database send a batch each at once, both held
+    /// to the same value of a key that each replaces: one applies, and the
+    /// other, finding the value the first wrote, applies nothing. The second
+    /// connection is opened before the first creates the tables; with
+    /// `second_up_to_date`, it reads the key before the batches, which brings
+    /// it up to the tables.
+    #[cfg(all(feature = "async", feature = "transactional", feature = "indexed-db"))]
+    async fn requirements_racing_on_two_connections(name: &str, second_up_to_date: bool) {
         use keyvalue::{AsyncKVWriteTransaction, AsyncKeyValueDB, AsyncTransactionalKVDB};
 
-        let name = "test_async_indexed_db_requirements_racing_on_two_connections_db";
         let first = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
         let second = keyvalue::indexed_db::IndexedDB::open(name).await.unwrap();
         AsyncKeyValueDB::insert(&first, "flags", "k", b"0")
@@ -348,6 +373,12 @@ mod tests {
         AsyncKeyValueDB::insert(&first, "data", "start", b"")
             .await
             .unwrap();
+        if second_up_to_date {
+            assert_eq!(
+                AsyncKeyValueDB::get(&second, "flags", "k").await.unwrap(),
+                Some(b"0".to_vec())
+            );
+        }
 
         let batch = |value: &'static [u8]| {
             vec![
